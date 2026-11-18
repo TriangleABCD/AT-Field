@@ -99,21 +99,74 @@ pub fn confidential_end() -> usize {
     limits().conf_end
 }
 
-/// 条目编号分配。
+/// `mseccfg` 的字段（Smepmp）。位定义见 `machine.adoc` 的 mseccfg wavedrom：
+/// `MML` bit0、`MMWP` bit1、`RLB` bit2。
+pub const MSECCFG_MML: usize = 1 << 0;
+pub const MSECCFG_MMWP: usize = 1 << 1;
+pub const MSECCFG_RLB: usize = 1 << 2;
+
+/// Smepmp（`MML=1`）下的 `pmpcfg` 低 8 位编码。
 ///
-/// 0..5 归固件（MMIO、固件三段、以及一条空占位），6 号起归本模块：
-/// TOR 链要求地址严格递增，而 `L=1` 条目锁定后不可移动，所以编号必须是常量。
-mod slot {
-    /// 宿主 RAM 上半段 `[固件末, conf_start)`；固件原来设的是 `[固件末, RAM 顶)`。
-    pub const HOST_RAM: usize = 6;
-    /// TSM 代码区，`L=1 RX`。
-    pub const TSM_CODE: usize = 7;
-    /// TSM 数据区（含栈与将来的堆），`L=1 RW`。
-    pub const TSM_DATA: usize = 8;
-    /// TVM 机密页池，`A=OFF` 占位；将来改成 `L=0 RW` 并在跑 TVM 时开关。
-    pub const TVM_POOL: usize = 9;
-    /// `conf_end` 以上：不给宿主任何权限。
-    pub const ABOVE_RAM: usize = 10;
+/// 真值表见 `50-refs/riscv-isa-manual/repo/src/priv/smepmp.adoc` 的
+/// `norm:mml_truth_table`。注意**位序是 `L`=bit7、`R`=bit0、`W`=bit1、`X`=bit2**，
+/// 所以"直觉上的 `L,R,W,X` 四位串"不等于字节值，这里直接写成字节。
+mod smepmp {
+    /// `0 0 1 1`：**共享数据**，M 与 S/U 都可读写。UART 这类两边都要写的 MMIO 用它。
+    /// （注意 `1 1 1 1` 也是"共享"，但对双方**只读**，写不了 THR。）
+    pub const SHARED_RW: usize = 0b0000_0110;
+    /// `1 1 0 1`：M 独占，M 可读+执行，S/U 拒绝。
+    pub const M_ONLY_RX: usize = 0b1000_0101;
+    /// `1 1 0 0`：M 独占只读。
+    pub const M_ONLY_R: usize = 0b1000_0001;
+    /// `1 1 1 0`：M 独占读写。
+    pub const M_ONLY_RW: usize = 0b1000_0011;
+    /// `0 1 1 1`：S/U 独占读写执行（M 拒绝）。
+    pub const SU_ONLY_RWX: usize = 0b0000_0111;
+}
+
+/// `pmpcfg.A` 的 TOR 编码（bit4:3 = 01）。
+const TOR_FIELD: usize = 0x08;
+
+/// 每个条目要写入的配置字节（含 A 字段）。下标就是条目编号。
+///
+/// 为什么整条链一次写全、而不是"只改建 6 号以后"：`MML=1` 改变了**所有**条目的
+/// 解释方式，固件原先那几条 `L=0`（只约束 S/U）在 `MML=1` 下会变成
+/// "S/U 独占、M 拒绝"，固件自己立刻失去 `.text`/`.data`/MMIO。所以必须一次性
+/// 重写整条链。
+const ENCODINGS: [usize; 16] = [
+    /* 0  链锚（永不匹配）        */ 0x00,
+    /* 1  MMIO（UART/CLINT/PLIC） */ smepmp::SHARED_RW | TOR_FIELD,
+    /* 2  空区间（只为链锚）      */ 0x00,
+    /* 3  固件 .text              */ smepmp::M_ONLY_RX | TOR_FIELD,
+    /* 4  固件 .rodata            */ smepmp::M_ONLY_R | TOR_FIELD,
+    /* 5  固件 .data/.bss/栈      */ smepmp::M_ONLY_RW | TOR_FIELD,
+    /* 6  宿主 RAM（含 DTB）      */ smepmp::SU_ONLY_RWX | TOR_FIELD,
+    /* 7  TSM 代码                */ smepmp::M_ONLY_RX | TOR_FIELD,
+    /* 8  TSM 数据                */ smepmp::M_ONLY_RW | TOR_FIELD,
+    /* 9  TVM 页池（v0 不开）     */ 0x00,
+    /* 10 RAM 以上（v0 不开）     */ 0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+];
+
+fn read_mseccfg() -> usize {
+    read_csr!("0x747")
+}
+
+fn write_mseccfg(value: usize) {
+    write_csr!("0x747", value);
+}
+
+/// 把 8 个配置字节拼成一个 `pmpcfg`（字节 i 对应条目 i）。
+fn pack(bytes: &[usize]) -> usize {
+    let mut word = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        word |= byte << (8 * index);
+    }
+    word
 }
 
 /// 条目地址匹配模式（`pmpcfg.A`，bit4:3）。
@@ -168,37 +221,41 @@ impl Entry {
         }
     }
 
-    fn permissions(&self) -> &'static str {
-        match (self.read, self.write, self.execute) {
-            (true, true, true) => "RWX",
-            (true, true, false) => "RW",
-            (true, false, true) => "RX",
-            (false, true, true) => "WX",
-            (true, false, false) => "R",
-            (false, true, false) => "W",
-            (false, false, true) => "X",
-            (false, false, false) => "NONE",
+    /// `MML=1` 时 `L`/`R`/`W`/`X` 的含义（`smepmp.adoc` 的 `norm:mml_truth_table`）。
+    fn semantics(&self) -> &'static str {
+        match (self.locked, self.read, self.write, self.execute) {
+            (false, false, false, false) => "不可访问",
+            (false, false, false, true) => "S/U 仅执行",
+            (false, false, true, false) => "共享数据：M 读写 / S/U 只读",
+            (false, false, true, true) => "共享数据：双方读写",
+            (false, true, false, false) => "S/U 只读",
+            (false, true, false, true) => "S/U 读+执行",
+            (false, true, true, false) => "S/U 读写",
+            (false, true, true, true) => "S/U 读写执行",
+            (true, false, false, false) => "锁定：不可访问",
+            (true, false, false, true) => "锁定：M 仅执行",
+            (true, false, true, false) => "锁定共享代码：双方仅执行",
+            (true, false, true, true) => "锁定共享代码：S/U 仅执行 / M 读+执行",
+            (true, true, false, false) => "锁定：M 只读",
+            (true, true, false, true) => "锁定：M 读+执行",
+            (true, true, true, false) => "锁定：M 读写",
+            (true, true, true, true) => "锁定共享数据：双方只读",
         }
     }
 }
 
-/// 配置字节：`L<<7 | A<<3 | X<<2 | W<<1 | R`。
-const fn config_byte(locked: bool, a: usize, xwr: usize) -> usize {
-    ((locked as usize) << 7) | (a << 3) | xwr
-}
-
-const TOR: usize = 0b01;
-const OFF: usize = 0b00;
-const RWX: usize = 0b111;
-const RW: usize = 0b011;
-const RX: usize = 0b101;
-const NONE: usize = 0b000;
-
 /// 打印当前配置，并按 `pmpaddr` 把 TOR 区间还原出来（`[prev<<2, self<<2)`）。
 pub fn report() {
-    // 注意：这里**不读 `mseccfg`**。QEMU 只在开了 Smepmp 时才实现该 CSR
-    // （`target/riscv/csr.c:have_mseccfg`），未开时读一次就是 illegal instruction；
-    // 而本设计走经典语义，一个字段都不用它，所以没有读的理由。
+    // 只在 Smepmp 存在时才能读 `mseccfg`（QEMU 用 `have_mseccfg` 门控）；
+    // 现在本设计**依赖** Smepmp，读不到就是平台配置错了，读到即报。
+    let mseccfg = read_mseccfg();
+    crate::println!(
+        "PMP: mseccfg = {:#x}（MML={} MMWP={} RLB={}）",
+        mseccfg,
+        ((mseccfg & MSECCFG_MML) != 0) as u8,
+        ((mseccfg & MSECCFG_MMWP) != 0) as u8,
+        ((mseccfg & MSECCFG_RLB) != 0) as u8
+    );
     let cfg0 = read_csr!("0x3a0");
     let cfg2 = read_csr!("0x3a2");
     let addresses = [
@@ -231,13 +288,12 @@ pub fn report() {
             usize::MAX
         };
         crate::println!(
-            "PMP: entry {:2} [{:#012x}, {:#012x}) {:>5} {:<4} L={}",
+            "PMP: entry {:2} [{:#012x}, {:#012x}) {:>5} {:<26}",
             entry.index,
             lower,
             upper,
             entry.match_mode.name(),
-            entry.permissions(),
-            entry.locked as u8
+            entry.semantics()
         );
     }
     crate::println!(
@@ -253,18 +309,19 @@ pub fn report() {
 pub fn install() {
     // 前置校验：固件那条"宿主 RAM RWX"应当是 6 号、`L=0 RWX`、上界 = RAM 顶。
     // 不满足说明固件的链条形状变了，我们的"只改建 6 号以后"假设不再成立。
-    let host_ram_cfg = entry_at(slot::HOST_RAM, read_csr!("0x3a0"), read_csr!("0x3a2"));
+    const HOST_RAM: usize = 6;
+    let host_ram_cfg = entry_at(HOST_RAM, read_csr!("0x3a0"), read_csr!("0x3a2"));
     let host_ram_top = read_csr!("0x3b6") << 2;
     if host_ram_cfg.match_mode != Match::Tor
         || host_ram_cfg.locked
-        || host_ram_cfg.permissions() != "RWX"
+        || !(host_ram_cfg.read && host_ram_cfg.write && host_ram_cfg.execute)
         || host_ram_top != confidential_end()
     {
         crate::println!(
             "\x1b[31m!! PMP: 固件链条形状不符预期（entry {} A={} {} L={} top={:#x}，期望 TOR RWX L=0 top={:#x}）\x1b[0m",
-            slot::HOST_RAM,
+            HOST_RAM,
             host_ram_cfg.match_mode.name(),
-            host_ram_cfg.permissions(),
+            host_ram_cfg.semantics(),
             host_ram_cfg.locked as u8,
             host_ram_top,
             confidential_end()
@@ -272,46 +329,47 @@ pub fn install() {
         crate::halt();
     }
 
-    // 1. 先把所有 pmpaddr 写对（此刻没有任何 `L=1` 条目，可自由修改）。
+    // Smepmp 不是可选的：只有 `MML=1` 时 `L=1` 才是"M-only"，那才是"宿主看不到
+    // 机密区"。经典语义下 `L=1` 只是"RWX 也约束 M"，S/U 照样按 RWX 放行——
+    // 2026-11-18 实测过（长基努斯在 S 模式读通了机密区）。
+    crate::println!("PMP: 需要 Smepmp（mseccfg）；-cpu 未开 smepmp 时下一句就会 trap");
+
+    // 1. 先置 RLB=1：允许改锁定条目，也给"MML=1 之后再写带 X 的 M-only 条目"留窗口。
+    write_mseccfg(MSECCFG_RLB);
+
+    // 2. 写 6..10 的 pmpaddr（1..5 沿用固件铺好的，地址不需要我们知道）。
     write_csr!("0x3b6", confidential_start() >> 2); // 6: 宿主 RAM 止于机密区
-    write_csr!("0x3b7", code_region_end() >> 2); // 7: 代码区终点
+    write_csr!("0x3b7", code_region_end() >> 2); // 7: TSM 代码区终点
     write_csr!("0x3b8", tsm_data_end() >> 2); // 8: TSM 数据区终点
     write_csr!("0x3b9", confidential_end() >> 2); // 9: 页池终点（也是 10 号的下界）
     write_csr!("0x3ba", usize::MAX >> 2); // 10: 无上界
 
-    // 2. `pmpcfg0`：保留 0..5 原样，只改 6/7。7 号在这一步变成 `L=1` 并锁死。
-    let host_ram = config_byte(false, TOR, RWX);
-    let tsm_code = config_byte(true, TOR, RX);
-    let cfg0 = replace_byte(read_csr!("0x3a0"), slot::HOST_RAM, host_ram);
-    let cfg0 = replace_byte(cfg0, slot::TSM_CODE, tsm_code);
+    // 3. 一次写全 16 条配置：`MML=1` 会改变所有条目的解释，不能只改自己那几条。
+    let cfg0 = pack(&ENCODINGS[0..8]);
+    let cfg2 = pack(&ENCODINGS[8..16]);
     write_csr!("0x3a0", cfg0);
-
-    // 3. `pmpcfg2`：8 号 TSM 数据（L=1 RW）、9 号页池（OFF 占位）、10 号 RAM 以上（NONE）。
-    let tsm_data = config_byte(true, TOR, RW);
-    let tvm_pool = config_byte(false, OFF, NONE);
-    let above_ram = config_byte(false, TOR, NONE);
-    let mut cfg2 = read_csr!("0x3a2");
-    cfg2 = replace_byte(cfg2, slot::TSM_DATA - 8, tsm_data);
-    cfg2 = replace_byte(cfg2, slot::TVM_POOL - 8, tvm_pool);
-    cfg2 = replace_byte(cfg2, slot::ABOVE_RAM - 8, above_ram);
     write_csr!("0x3a2", cfg2);
 
-    // 对账：读回来看是否真写进去了（`L=1` 之后没有第二次机会）。
-    if read_csr!("0x3a0") != cfg0 || read_csr!("0x3a2") != cfg2 {
-        crate::println!("\x1b[31m!! PMP: 写后读回不一致，配置没有生效\x1b[0m");
+    // 4. 置 MML=1（sticky）。此刻 RLB 还是 1，所以这条写入被接受。
+    write_mseccfg(MSECCFG_RLB | MSECCFG_MML);
+
+    // 5. 清 RLB=0（sticky，此后不可再置位）——所有 L=1 条目与 MML 一起锁死。
+    write_mseccfg(MSECCFG_MML);
+
+    // 对账：读回来看是否真写进去了（MML 之后没有第二次机会）。
+    let mseccfg = read_mseccfg();
+    if read_csr!("0x3a0") != cfg0
+        || read_csr!("0x3a2") != cfg2
+        || mseccfg & MSECCFG_MML == 0
+        || mseccfg & MSECCFG_RLB != 0
+    {
+        crate::println!(
+            "\x1b[31m!! PMP: 写后读回不一致（mseccfg={:#x}），配置没有生效\x1b[0m",
+            mseccfg
+        );
         crate::halt();
     }
-    crate::println!(
-        "PMP: 已装入 {} 条（0..{}），机密区对外封闭",
-        11,
-        slot::ABOVE_RAM
-    );
-}
-
-/// 把一个 64 位 `pmpcfg` 里的第 `index` 个字节换成 `byte`。
-fn replace_byte(word: usize, index: usize, byte: usize) -> usize {
-    let shift = 8 * index;
-    (word & !(0xff << shift)) | ((byte & 0xff) << shift)
+    crate::println!("PMP: Smepmp 已开启（MML=1、RLB=0）：L=1 从此是 M 独占");
 }
 
 fn entry_at(index: usize, cfg0: usize, cfg2: usize) -> Entry {
