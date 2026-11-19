@@ -5,51 +5,65 @@
 # 调用约定（宿主固件侧遵守）：
 #   a0 = hartid
 #   a1 = 角色：0 = boot hart（primary），1 = 其它 hart（secondary）
-#   a2 = 下一阶段 FDT 的物理地址（0 = 固件没给）；本入口把它作为 Rust 的第二个参数
+#   a2 = 下一阶段 FDT 的物理地址（0 = 固件没给）
 #   ra = 返回地址
-#   sp / gp = 调用者的，AT Field 必须原样还回去
+#   sp / gp / tp = 调用者的，AT Field 必须原样还回去
 #
-# 本入口**绝不触碰任何 CSR**：trap 向量、委派配置、mstatus/mie 全部归宿主固件。
-# （较早的冷启动版本会清这些 CSR 并接管 mtvec；那个语义等做独立镜像自启动时
-#  再单独开一个入口，不能混在这里，否则会破坏固件的 trap 处理。）
+# 本入口**不碰 trap 相关的 CSR**（mtvec / 委派 / mstatus / mie 都归固件）；
+# trap 接管是后续步骤，等能转发陌生 trap 了再谈。
 #
-# 注：本文件由 global_asm!(include_str!(...)) 引入，不经 C 预处理器，
-# 因此注释统一用汇编的 `#` 风格（LLVM 的 RISC-V 汇编器不认 `/* */`）。
+# 每次进来做三件事：
+#   1. 算出本 hart 在 ② 段（每-hart 区）的那一格，
+#      tp = 该格栈顶 = 状态结构地址（布局见 linker.ld 与 src/hart.rs）
+#   2. 把调用者的 ra/sp/gp/s0/tp 存进该格最前面 5 个字
+#   3. gp 指向自己的 .sdata、sp 用自己的栈
+#
+# 注：本文件由 global_asm!(include_str!(...)) 引入，不经 C 预处理器，注释用 `#`。
 
-.attribute arch, "rv64gc"   # 声明 ISA，汇编器才放行 mul 等 M 扩展指令
-
-.equ STACK_PER_HART, 0x4000    # 每 hart 栈 16 KiB；与 linker.ld 的栈区大小由 ASSERT 绑定
+.attribute arch, "rv64gc"
 .option norvc
+
+# ② 段的几何参数。**必须与 linker.ld 一致**：脚本里有 ASSERT 绑死这三个值，
+# 任何一边改动而另一边没跟上，链接阶段就会报错（`li` 吃不了符号，所以只能在这儿
+# 写常量）。
+.equ HART_CAPACITY,  8
+.equ HART_STRIDE,    0x9000      # 32 KiB 栈 + 4 KiB 状态
+.equ STACK_PER_HART, 0x8000
 
 .section .text.entry
 .global _start
 _start:
-    # 1. 保存调用者的 ra/sp/gp，以及 s0（本入口用它跨 Rust 调用持住槽位地址）。
-    #    槽位表在 .hart_save（**不是** .bss：primary 会清 .bss，而这里存着当前
-    #    hart 正在用的返回路径）。写在前、读在后，不依赖它预先清零。
-    la   t0, HF_SAVE
-    andi t1, a0, 7              # 实验阶段：最多 8 个 hart；>8 会复用槽位（已知限制）
-    slli t1, t1, 5              # 32 字节 / 槽
-    add  t0, t0, t1
-    sd   ra, 0(t0)
-    sd   sp, 8(t0)
-    sd   gp, 16(t0)
-    sd   s0, 24(t0)
-    mv   s0, t0                 # s0 是 callee-saved，Rust 代码会替我们保住
+    # 0. hartid 越界就停机。**先检查再算地址**：否则会算到别人那一格并写坏它。
+    #    （论文项目不做恢复：越界说明配置错了，停下来比继续安全。）
+    li   t0, HART_CAPACITY
+    bgeu a0, t0, .Lhalt
 
-    # 2. 切到 AT Field 自己的运行环境
-.option push
-.option norelax
-    la   gp, __global_pointer$
-.option pop
-    la   sp, _stack_top
+    # 1. 槽位计算：t1 = _hart_area_start + hartid * _hart_stride + _stack_per_hart
+    la   t1, _hart_area_start
+    li   t2, HART_STRIDE
+    mul  t3, a0, t2
+    add  t1, t1, t3
     li   t2, STACK_PER_HART
-    andi t3, a0, 7
-    mul  t3, t3, t2
-    sub  sp, sp, t3             # 每 hart 一段栈，避免并发调用互相踩踏
+    add  t1, t1, t2
 
-    # 3. 按角色分派到两个 Rust 入口。
-    #    Rust 侧签名是 (_hartid, fdt)：角色只在汇编里看，FDT 地址搬到 a1。
+    # 2. 保存调用者上下文。tp 的旧值先挪到 t4 —— 下一步马上就要覆盖 tp。
+    mv   t4, tp
+    sd   ra, 0(t1)
+    sd   sp, 8(t1)
+    sd   gp, 16(t1)
+    sd   s0, 24(t1)
+    sd   t4, 32(t1)
+    mv   tp, t1                 # tp 从此指向本 hart 的状态结构
+
+    # 3. 切到 AT Field 自己的运行环境（栈就在 tp 处，向下生长）。
+    .option push
+    .option norelax
+    la   gp, __global_pointer$
+    .option pop
+    mv   sp, tp
+
+    # 4. 按角色分派。Rust 侧签名是 (_hartid, fdt)：角色只在汇编里看，
+    #    FDT 地址搬到 a1。
     bnez a1, .Lsecondary_entry
 .Lprimary_entry:
     mv   a1, a2
@@ -59,21 +73,16 @@ _start:
     mv   a1, a2
     call _secondary_main
 
-    # 4. 原样还回调用者环境并返回
+    # 5. 原样还回调用者环境（含 tp）。
 .Lepilogue:
-    ld   ra, 0(s0)
-    ld   sp, 8(s0)
-    ld   gp, 16(s0)
-    ld   s0, 24(s0)
+    ld   ra, 0(tp)
+    ld   sp, 8(tp)
+    ld   gp, 16(tp)
+    ld   s0, 24(tp)
+    ld   t0, 32(tp)             # 调用者的旧 tp 先读出来，再覆盖 tp
+    mv   tp, t0
     ret
 
-# 每 hart 的调用者上下文保存槽：8 hart x 4 word x 8 字节。
-#
-# 用**独立段**而不是 .bss：primary 阶段会清零 .bss，而这里存着当前 hart 正在用的
-# 返回路径（ra/sp/gp/s0）。混进 .bss 的话，清完返回地址就变成 0。
-# linker.ld 里的 `.hart_save (NOLOAD)` 吸收本段。
-.section .hart_save, "aw", @nobits
-.align 3
-.global HF_SAVE
-HF_SAVE:
-    .zero 256
+.Lhalt:
+    wfi
+    j    .Lhalt

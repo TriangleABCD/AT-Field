@@ -15,6 +15,8 @@
 
 mod console;
 mod fdt;
+mod hart;
+mod layout;
 mod pmp;
 mod trap;
 mod uart;
@@ -67,6 +69,24 @@ pub extern "C" fn _secondary_main(hart_id: usize, fdt: usize) {
 /// 目前：打印 + FDT 头握手 → 读旧 PMP 配置 → 装新链 → 对账 → 写保护自检。
 fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
     crate::println!("\x1b[31mHART {}: AT Field init (primary)\x1b[0m", hart_id);
+
+    // 每-hart 状态：每个 hart 由自己填自己那一格（primary 不碰别人的）。
+    hart::init(hart_id, hart::Role::Primary);
+    let (stack_low, stack_high) = hart::stack_bounds();
+    crate::println!(
+        "HART {}: tp 绑定 {}（栈 [{:#x}, {:#x})，共 {} KiB）",
+        hart_id,
+        if hart::tp_is_bound() {
+            "正确"
+        } else {
+            "错误（start.S 与 hart.rs 不一致）"
+        },
+        stack_low,
+        stack_high,
+        (stack_high - stack_low) / 1024
+    );
+    layout::report();
+
     fdt::report(fdt);
 
     // 先装临时向量，再动任何 CSR/条目：万一 `mseccfg` 不存在或配置写坏，
@@ -83,7 +103,7 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
 
     if PMP_SELF_TEST {
         // 向代码区（`L=1 RX`）写一字节：期望 store/AMO access fault。
-        trap::probe_write_to_code(pmp::confidential_start());
+        trap::probe_write_to_code(layout::conf_start());
     }
     trap::restore(saved_mtvec);
 
@@ -100,14 +120,38 @@ const PMP_SELF_TEST: bool = false;
 
 /// 每 hart 初始化：per-hart 状态、per-hart PMP 条目……
 ///
-/// 目前只有打印。FDT 地址每 hart 都传一遍，是为了验证固件确实对**所有** hart
-/// 给了同一个值（不对的话后面的 per-hart 解析会各读各的）。
+/// PMP 与 `mseccfg` 都是 **per-hart CSR**，所以每个 hart 都要自己装一遍链——只在
+/// boot hart 上装，别的 hart 跑起 S 态代码时仍是固件那套经典配置，机密区对它形同虚设。
+///
+/// 顺序由固件保证：secondary 进来时 boot hart 已完成 primary 初始化（`PRIMARY_DONE`），
+/// 所以这里可以直接用 `linker.ld` 的常量，不必再等。
+///
+/// FDT 地址每 hart 都打印一次，是为了验证固件确实对**所有** hart 给了同一个值
+/// （不对的话 per-hart 解析会各读各的）。
 fn secondary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
     crate::println!(
         "\x1b[33mHART {}: AT Field init (secondary), fdt {:#x}\x1b[0m",
         hart_id,
         fdt
     );
+
+    // 每-hart 状态：各自填各自那格。
+    hart::init(hart_id, hart::Role::Secondary);
+    let (stack_low, stack_high) = hart::stack_bounds();
+    crate::println!(
+        "HART {}: tp 绑定 {}（栈 [{:#x}, {:#x})）",
+        hart_id,
+        if hart::tp_is_bound() {
+            "正确"
+        } else {
+            "错误"
+        },
+        stack_low,
+        stack_high
+    );
+
+    // 失败时该 hart 停机（fail-stop），不影响别的 hart 已经装好的配置。
+    pmp::install_on_hart(hart_id);
     Ok(())
 }
 

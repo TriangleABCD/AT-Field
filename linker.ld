@@ -37,6 +37,17 @@ SECTIONS
     PROVIDE(_tsm_data_end = _conf_start + 0x4000000);     /* 64 MiB：数据/栈/堆（RW） */
     PROVIDE(_conf_end = 0x280000000);                     /* RAM 顶（-m 8G） */
 
+    /* ② 每-hart 区的几何参数：链接期定死，启动期只做一次乘法（start.S 里）。
+     * 每格 = 栈（在下，向下生长）+ 状态结构（在上，tp 指向它）。 */
+    PROVIDE(_stack_per_hart = 0x8000);                    /* 32 KiB */
+    PROVIDE(_hart_state_size = 0x1000);                   /* 4 KiB */
+    PROVIDE(_hart_stride = _stack_per_hart + _hart_state_size);   /* 0x9000 */
+    PROVIDE(_hart_capacity = 8);
+    PROVIDE(_hart_area_start = _conf_start + 0x10000);
+    PROVIDE(_hart_area_end = _hart_area_start + _hart_capacity * _hart_stride);
+    /* ③ 运行期区起点（堆从这里往上长，到 _tsm_data_end 为止）。 */
+    PROVIDE(_heap_start = _hart_area_end);
+
     . = _conf_start;
 
     .text : {
@@ -61,6 +72,9 @@ SECTIONS
         QUAD(_code_region_end)
         QUAD(_tsm_data_end)
         QUAD(_conf_end)
+        QUAD(_hart_area_start)
+        QUAD(_hart_stride)
+        QUAD(_heap_start)
         . = ALIGN(8);
     }
 
@@ -85,45 +99,43 @@ SECTIONS
         PROVIDE(_bss_end = .);
     }
 
-    /* 每 hart 的调用者上下文保存槽（内容由 start.S 的 `HF_SAVE` 定义）。
+    /* ② 每-hart 区：8 格 × (32 KiB 栈 + 4 KiB 状态)，NOLOAD。
      *
-     * **单独成段且 NOLOAD，不能放进 .bss**：primary 阶段要清零 .bss，而这里
-     * 存着**当前 hart 正在用的** ra/sp/gp/s0——混进 .bss 的话，一清就把自己的
-     * 返回路径抹掉，`ret` 会跳到 0。 */
-    .hart_save (NOLOAD) : {
-        . = ALIGN(8);
-        *(.hart_save)
-        . = ALIGN(8);
-    }
-
-    /* 每 hart 的栈区：128 KiB，按 16 KiB 切给 8 个 hart（见 start.S 的
-     * `STACK_PER_HART`）。NOLOAD：不占文件内容。
-     * 后续换成从机密内存分配的每 hart 栈（见 PMP 条目分层方案）。 */
-    .stack (NOLOAD) : {
-        . = ALIGN(16);
-        PROVIDE(_stack_bottom = .);
-        . += 0x20000;
-        PROVIDE(_stack_top = .);
+     * 布局（每格，见 start.S 与 hart.rs）：
+     *   slot_base + 0x0000 .. +0x8000   栈（向下生长，sp 初值 = +0x8000）
+     *   slot_base + 0x8000 .. +0x9000   状态结构（tp 指向这里；
+     *                                   最前面 5 个字是调用者上下文，start.S 写）
+     *
+     * 为什么独立成段、不放进 .bss：①primary 会清 .bss，而这里存着当前 hart 正在用的
+     * ra/sp/gp/s0/tp；②它必须按固定步长排布，靠 hartid 乘法定位，不能跟着 .bss 涨缩。 */
+    . = _hart_area_start;
+    .hart_area (NOLOAD) : {
+        . = . + (_hart_area_end - _hart_area_start);
     }
 
     /* 编译期护栏：入口必须是机密区的第一个字节，宿主固件才敢按常量跳。 */
     ASSERT(_start == _conf_start, "AT Field entry must sit at the confidential region base")
 
-    /* 代码区必须装得下 .text + .rodata + .conf_limits（RX 条目盖这一段）。 */
-    ASSERT(_conf_limits + 32 <= _code_region_end,
+    /* 代码区必须装得下 .text + .rodata + .conf_limits（7 个 QUAD = 56 字节）。 */
+    ASSERT(_conf_limits + 56 <= _code_region_end,
            "AT Field .conf_limits escaped the RX region (_code_region_end)")
-    ASSERT(. <= _conf_end, "AT Field image escaped the confidential region")
 
-    /* 镜像（含栈）不能超出 TSM 自有数据区。 */
-    ASSERT(_stack_top <= _tsm_data_end,
-           "AT Field stack escaped the TSM data region (_tsm_data_end)")
+    /* 镜像（.data/.bss）不能越过每-hart 区的起点，否则清 .bss 会打到栈/状态。 */
+    ASSERT(_bss_end <= _hart_area_start,
+           "AT Field image data overlapped the per-hart area (_hart_area_start)")
+
+    /* 分段必须相接且都在机密区内。 */
+    ASSERT(_hart_area_end == _heap_start, "per-hart area must end where the heap starts")
+    ASSERT(_heap_start < _tsm_data_end, "runtime heap must be non-empty")
+    ASSERT(_conf_start + 0x10000 == _hart_area_start, "per-hart area must follow the image")
+    /* 这三个值在 start.S 里以 `.equ` 重复了一遍（`li` 不能吃符号），这里绑死。 */
+    ASSERT(_hart_capacity == 8, "hart capacity must match start.S (HART_CAPACITY)")
+    ASSERT(_hart_stride == 0x9000, "hart stride must match start.S (HART_STRIDE)")
+    ASSERT(_stack_per_hart == 0x8000, "stack size must match start.S (STACK_PER_HART)")
 
     /* 分区顺序必须严格递增，TOR 链才成立。 */
     ASSERT(_conf_start < _code_region_end, "code region must be non-empty")
     ASSERT(_code_region_end < _tsm_data_end, "TSM data region must be non-empty")
     ASSERT(_tsm_data_end < _conf_end, "TVM pool must be non-empty")
 
-    /* 栈区必须正好是 start.S 里 STACK_PER_HART(0x4000) 的 8 倍。 */
-    ASSERT(_stack_top - _stack_bottom == 8 * 0x4000,
-           "stack region must be 8 * STACK_PER_HART (0x20000)")
 }

@@ -53,52 +53,6 @@ macro_rules! write_csr {
     }};
 }
 
-/// 机密区边界，由 `linker.ld` 的 `.conf_limits` 段提供。
-///
-/// **为什么不直接取符号地址**：这四个边界离镜像 4 GiB，`addr_of!(_conf_end)` 会生成
-/// PC 相对的 `R_RISCV_PCREL_HI20` 重定位，编译器报 "out of range"（实测）。
-/// 链接脚本因此把它们作为 **4 个 `usize` 数据**放进镜像（`.conf_limits`），
-/// 本模块按数据读走——单一定义仍在 `linker.ld`，没有第二份常量。
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Limits {
-    conf_start: usize,
-    code_region_end: usize,
-    tsm_data_end: usize,
-    conf_end: usize,
-}
-
-unsafe extern "C" {
-    /// `linker.ld` 的 `.conf_limits`：四个边界，顺序与 [`Limits`] 一致。
-    static _conf_limits: Limits;
-}
-
-fn limits() -> Limits {
-    // SAFETY: `_conf_limits` 是链接脚本放进镜像的只读数据（4×usize，8 字节对齐），
-    // 生命周期与镜像相同；`Copy` 读出来的是一份快照。
-    unsafe { core::ptr::read(core::ptr::addr_of!(_conf_limits)) }
-}
-
-/// 机密区起点（= 镜像起点，也是 PMP 代码区的下界）。
-pub fn confidential_start() -> usize {
-    limits().conf_start
-}
-
-/// 代码区终点（也是 TSM 数据区的起点）；写保护自检拿它当靶子。
-pub fn code_region_end() -> usize {
-    limits().code_region_end
-}
-
-/// TSM 自有数据区终点；其后是 TVM 机密页池。
-pub fn tsm_data_end() -> usize {
-    limits().tsm_data_end
-}
-
-/// 机密区终点（= RAM 顶，要求 `-m 8G`）。
-pub fn confidential_end() -> usize {
-    limits().conf_end
-}
-
 /// `mseccfg` 的字段（Smepmp）。位定义见 `machine.adoc` 的 mseccfg wavedrom：
 /// `MML` bit0、`MMWP` bit1、`RLB` bit2。
 pub const MSECCFG_MML: usize = 1 << 0;
@@ -298,24 +252,30 @@ pub fn report() {
     }
     crate::println!(
         "PMP: 机密区 [{:#x}, {:#x})：代码 RX 到 {:#x}，TSM 数据 RW 到 {:#x}，其后是 TVM 页池",
-        confidential_start(),
-        confidential_end(),
-        code_region_end(),
-        tsm_data_end(),
+        crate::layout::conf_start(),
+        crate::layout::conf_end(),
+        crate::layout::code_region_end(),
+        crate::layout::tsm_data_end(),
     );
 }
 
-/// 安装条目。失败一律停机（fail-stop）：配置不对时继续跑等于放弃隔离。
-pub fn install() {
-    // 前置校验：固件那条"宿主 RAM RWX"应当是 6 号、`L=0 RWX`、上界 = RAM 顶。
-    // 不满足说明固件的链条形状变了，我们的"只改建 6 号以后"假设不再成立。
+/// 把整条 Smepmp 链装到**当前 hart** 上（PMP 与 `mseccfg` 都是 per-hart CSR）。
+///
+/// `verbose` 只控制信息性打印（primary 要，secondary 不要——固件已经把 secondary 串行化，
+/// 但每个 hart 打一张表会把输出糊掉）。
+///
+/// **失败一律停机**：这是论文的附带实现，不做部分可用性处理——任何一步对不上，
+/// 说明隔离已经不可信，继续跑没有意义，直接停在这里让现象可见。
+fn program_chain(verbose: bool) {
+    // 前置校验：固件的 6 号条目应当是"宿主 RAM RWX、L=0、上界 = RAM 顶"。
+    // 不满足说明固件链条的形状变了，我们对 pmpaddr 1..5 的复用假设不再成立。
     const HOST_RAM: usize = 6;
     let host_ram_cfg = entry_at(HOST_RAM, read_csr!("0x3a0"), read_csr!("0x3a2"));
     let host_ram_top = read_csr!("0x3b6") << 2;
     if host_ram_cfg.match_mode != Match::Tor
         || host_ram_cfg.locked
         || !(host_ram_cfg.read && host_ram_cfg.write && host_ram_cfg.execute)
-        || host_ram_top != confidential_end()
+        || host_ram_top != crate::layout::conf_end()
     {
         crate::println!(
             "\x1b[31m!! PMP: 固件链条形状不符预期（entry {} A={} {} L={} top={:#x}，期望 TOR RWX L=0 top={:#x}）\x1b[0m",
@@ -324,24 +284,26 @@ pub fn install() {
             host_ram_cfg.semantics(),
             host_ram_cfg.locked as u8,
             host_ram_top,
-            confidential_end()
+            crate::layout::conf_end()
         );
         crate::halt();
     }
 
-    // Smepmp 不是可选的：只有 `MML=1` 时 `L=1` 才是"M-only"，那才是"宿主看不到
-    // 机密区"。经典语义下 `L=1` 只是"RWX 也约束 M"，S/U 照样按 RWX 放行——
-    // 2026-11-18 实测过（长基努斯在 S 模式读通了机密区）。
-    crate::println!("PMP: 需要 Smepmp（mseccfg）；-cpu 未开 smepmp 时下一句就会 trap");
+    if verbose {
+        // Smepmp 不是可选的：只有 `MML=1` 时 `L=1` 才是"M-only"，那才是"宿主看不到
+        // 机密区"。经典语义下 `L=1` 只是"RWX 也约束 M"，S/U 照样按 RWX 放行——
+        // 2026-11-18 实测过（longinus 在 S 模式读通了机密区）。
+        crate::println!("PMP: 需要 Smepmp（mseccfg）；-cpu 未开 smepmp 时下一句就会 trap");
+    }
 
     // 1. 先置 RLB=1：允许改锁定条目，也给"MML=1 之后再写带 X 的 M-only 条目"留窗口。
     write_mseccfg(MSECCFG_RLB);
 
     // 2. 写 6..10 的 pmpaddr（1..5 沿用固件铺好的，地址不需要我们知道）。
-    write_csr!("0x3b6", confidential_start() >> 2); // 6: 宿主 RAM 止于机密区
-    write_csr!("0x3b7", code_region_end() >> 2); // 7: TSM 代码区终点
-    write_csr!("0x3b8", tsm_data_end() >> 2); // 8: TSM 数据区终点
-    write_csr!("0x3b9", confidential_end() >> 2); // 9: 页池终点（也是 10 号的下界）
+    write_csr!("0x3b6", crate::layout::conf_start() >> 2); // 6: 宿主 RAM 止于机密区
+    write_csr!("0x3b7", crate::layout::code_region_end() >> 2); // 7: TSM 代码区终点
+    write_csr!("0x3b8", crate::layout::tsm_data_end() >> 2); // 8: TSM 数据区终点
+    write_csr!("0x3b9", crate::layout::conf_end() >> 2); // 9: 页池终点（也是 10 号的下界）
     write_csr!("0x3ba", usize::MAX >> 2); // 10: 无上界
 
     // 3. 一次写全 16 条配置：`MML=1` 会改变所有条目的解释，不能只改自己那几条。
@@ -369,7 +331,25 @@ pub fn install() {
         );
         crate::halt();
     }
+}
+
+/// boot hart 的路径：打完整信息。
+pub fn install() {
+    program_chain(true);
     crate::println!("PMP: Smepmp 已开启（MML=1、RLB=0）：L=1 从此是 M 独占");
+}
+
+/// secondary hart 的路径：只打一行结果（4 个 hart 各打一张表会把输出糊掉）。
+///
+/// 为什么每个 hart 都要装：`mseccfg` 与 PMP 都是 **per-hart** CSR。只在 boot hart 上装，
+/// 意味着别的 hart 跑起 S 态代码时仍是固件那套经典配置——机密区对它形同虚设。
+pub fn install_on_hart(hart_id: usize) {
+    program_chain(false);
+    crate::println!(
+        "PMP: hart {} 已装链并锁死（mseccfg={:#x}，MML=1）",
+        hart_id,
+        read_mseccfg()
+    );
 }
 
 fn entry_at(index: usize, cfg0: usize, cfg2: usize) -> Entry {
