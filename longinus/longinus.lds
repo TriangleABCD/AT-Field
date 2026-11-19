@@ -50,13 +50,18 @@ SECTIONS
         PROVIDE(_bss_end = .);
     }
 
-    /* 栈：只是地址，不进镜像文件（loader 只装 .text/.rodata/.data 的内容）。 */
+    /* 栈：每 hart 一段（8 × 16 KiB），`start.S` 用 STACK_PER_HART 从 `_stack_end`
+     * 往下切。只是地址，不进镜像文件。 */
     .stack (NOLOAD) : {
         . = ALIGN(16);
         PROVIDE(_stack_start = .);
-        . += 0x10000;
+        . += 8 * 0x4000;
         PROVIDE(_stack_end = .);
     }
+
+    /* 栈区必须正好是 start.S 里 STACK_PER_HART(0x4000) 的 8 倍。 */
+    ASSERT(_stack_end - _stack_start == 8 * 0x4000,
+           "stack region must be 8 * STACK_PER_HART (0x20000)")
 
     /* 入口必须是 0x8020_0000 的第一个字节——固件按常量跳过来。 */
     ASSERT(_start == 0x80200000, "longinus entry must sit at 0x8020_0000")

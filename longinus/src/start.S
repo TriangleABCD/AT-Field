@@ -11,6 +11,8 @@
 .attribute arch, "rv64gc"
 .option norvc
 
+.equ STACK_PER_HART, 0x4000   # 16 KiB；与 linker script 的 ASSERT 绑定
+
 .section .text.start
 .global _start
 _start:
@@ -24,21 +26,29 @@ _start:
     csrw sstatus, zero
     csrw sie, zero
 
-    # 3. 清 .bss（链接脚本保证 _bss_start/_bss_end 8 字节对齐）。
+    # 3. 清 .bss：**只有 boot hart（hartid 0）做**。
+    #    .bss 是整份镜像共享的；后到的 hart 再清一次，会把前一个 hart 正在用的
+    #    静态量（例如 trap 判据）一并抹掉。
+    bnez a0, .Lskip_bss
     la   t0, _bss_start
     la   t1, _bss_end
-1:
+.Lbss_loop:
     sd   zero, 0(t0)
     addi t0, t0, 8
-    bltu t0, t1, 1b
+    bltu t0, t1, .Lbss_loop
 
-    # 4. 栈：从链接脚本给的顶端向下生长。
+    # 4. 栈：每 hart 一段，避免并发踩踏（栈区总大小由 linker script 的 ASSERT 绑定）。
+.Lskip_bss:
     la   sp, _stack_end
+    li   t2, STACK_PER_HART
+    andi t3, a0, 7
+    mul  t3, t3, t2
+    sub  sp, sp, t3
 
     # 5. 进 Rust。a0/a1 原样传下去（hartid / FDT 地址）。
     call rust_main
 
     # rust_main 是 `-> !`，正常不会回到这里；万一回来了就停下，别跑野。
-2:
+.Lhalt:
     wfi
-    j    2b
+    j    .Lhalt

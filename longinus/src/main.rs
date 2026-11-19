@@ -51,6 +51,10 @@ const CONFIDENTIAL_START: usize = 0x1_8000_0000;
 /// **接入真实内核后这里要换掉**。
 const HOST_SCRATCH: usize = 0x8ff0_0000;
 
+/// boot hart 的 hartid。QEMU 的 `fw_dynamic_info` 里 `boot_hart = 0`，固件按它选
+/// primary；将来若有别的引导方式，这里要改成从 FDT/SBI 取。
+const BOOT_HART: usize = 0;
+
 /// 期望"下一次 trap 的 `stval` 等于这个地址"。0 表示没有预期。
 ///
 /// trap 处理函数用它判断"这次违例是不是我们故意制造的"——否则只能靠人眼看输出。
@@ -62,6 +66,20 @@ static EXPECTED_FAULT_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 /// 我们这一版让它等于下一阶段 FDT 的物理地址。
 #[unsafe(no_mangle)]
 extern "C" fn rust_main(hart_id: usize, fdt: usize) -> ! {
+    // secondary hart：**暂时不参与测试**，初始化（gp/栈）完就 idle。
+    //
+    // 为什么现在就写：S 态看不出"自己是不是 boot hart"，只能靠固件传的 hartid。
+    // 现在还没有谁去唤醒 secondary（dynamic 模式下要 S 模式负载自己调 `sbi_hart_start`），
+    // 所以这条路径是**待验证**的；写成 idle 是为了将来真唤醒时不会让它们抢着跑检查、
+    // 把输出和 trap 判据搅乱。
+    if hart_id != BOOT_HART {
+        crate::println!(
+            "[longinus] hart {}：idle（S 态 secondary 暂不参与测试）",
+            hart_id
+        );
+        halt()
+    }
+
     install_trap_vector();
 
     crate::println!("[longinus] S 态已接管：hart {}，FDT @ {:#x}", hart_id, fdt);

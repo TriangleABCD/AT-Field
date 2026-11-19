@@ -73,6 +73,16 @@ cd ../run_cove
 链接选项来自 `build.rs` 而不是 `.cargo/config.toml`——后者按目录继承，
 `../.cargo/config.toml` 里的 `-Tlinker.ld` 会和这里的 `-Tlonginus.lds` 打架。
 
+## 多 hart 的约定（2026-11-19）
+
+- **secondary 进 idle**：S 态看不出"自己是不是 boot hart"，靠固件传的 `a0` 判断
+  （`BOOT_HART = 0`）。非 0 的 hart 打印一行后 `wfi`，**暂不参与测试**——现在也没有谁去
+  唤醒它们（dynamic 模式下要 S 模式负载自己调 `sbi_hart_start`），所以这条路径是待验证的。
+- **`.bss` 只由 boot hart 清**：`.bss` 是整份镜像共享的，后到的 hart 再清一次会把前一个
+  hart 正在用的静态量（例如 trap 判据）抹掉。
+- **每 hart 独立栈**：`start.S` 用 `STACK_PER_HART`（16 KiB）从 `_stack_end` 往下切，
+  链接脚本 `ASSERT` 把栈区总量绑成 8 × 16 KiB。
+
 ## 下一批检查（按"能证明什么"排序）
 
 1. **宿主内存可读写**：写读一段宿主 RAM，确认 PMP 没误伤自己。
