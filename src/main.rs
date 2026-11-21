@@ -17,6 +17,7 @@ mod console;
 mod fdt;
 mod hart;
 mod layout;
+mod page_info;
 mod pmp;
 mod trap;
 mod uart;
