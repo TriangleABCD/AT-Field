@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! 机密池的**每页账本**：一个机密页的元数据。
+//! 机密池的**账本**：每页一条 [`PageInfo`]，配一张空闲位图，外加池的几何与预算。
 //!
-//! **目前没有接线**：只有类型、编码与状态转移的守卫，没有任何调用方。位图、池区间、
-//! 分配器都还没写（见 `docs/decisions/2026-11-19-memory-management-plan.md`）。
+//! **目前没有接线**：没有存储（位图的 `&mut [u64]` 还没人给）、没有分配器入口、
+//! 启动期也没人调用。这一步只把"每页记什么、池在哪、位图长什么样"定下来。
+//!
+//! 为什么记录和位图放同一个模块：两者总是同时使用（位图管"是否分配"、`PageInfo.owner`
+//! 管"归谁"），且总共两百来行——拆成两个文件只会多一层跳转。
+//!
+//! # 一、每页记录
 //!
 //! ## 为什么是 2 字节
 //!
@@ -34,8 +39,33 @@
 //!
 //! 守卫失败返回 [`PageError`]；调用方按项目定位（`2026-11-19-paper-project-scope.md`）
 //! 一律停机，不做恢复。
+//!
+//! # 二、池几何与预算
+//!
+//! 池是 ③ 段的尾部 `[tsm_data_end, conf_end)`，两边都来自 `layout.rs`（也就是
+//! `linker.ld`），这里**不重复写常量**。8 GiB 布局下：
+//!
+//! ```text
+//! 池        0xFC00_0000 = 3.9375 GiB = 1,032,192 页（正好 16,128 个字）
+//! 位图      16,128 × 8 B = 129,024 B = 126 KiB
+//! PageInfo  1,032,192 × 2 B = 2,064,384 B = 1.97 MiB
+//! 合计      2,193,408 B = 2.09 MiB = 536 页
+//! ```
+//!
+//! # 三、位图
+//!
+//! **`1` = 已分配，`0` = 空闲**，与 `PageInfo::owner != 0` 必须始终一致。位图是"分配"的
+//! 真值，`owner` 是"归属"的真值，两者在同一个操作里一起改。
+//!
+//! 为什么用位图而不是 Salus 那样的空闲链：链表的 `next` 要么存在页里（页内容被写坏就断链），
+//! 要么存在 `PageInfo` 里（记录从 2 字节涨到 8 字节、多 6 MiB）。位图只花 126 KiB，
+//! 且**不怕页内容被写坏**——对论文项目里最难查的那类 bug 更友好。
 
-#![allow(dead_code)] // 尚未接线：等位图与分配器一起用
+#![allow(dead_code)] // 尚未接线：等启动期与分配器一起用
+
+use core::mem::size_of;
+
+use crate::layout;
 
 /// 机密页的粒度。池只按 4 KiB 管理（不做大页/超级页）。
 pub const PAGE_SIZE: usize = 4096;
@@ -209,5 +239,162 @@ impl PageInfo {
         }
         self.flags &= !flags::DIRTY;
         Ok(())
+    }
+}
+
+/// 池的起始物理地址（= `tsm_data_end`，TSM 自有内存与页池的分界）。
+pub fn pool_base() -> usize {
+    layout::tsm_data_end()
+}
+
+/// 池的结束物理地址（= `conf_end`，RAM 顶）。
+pub fn pool_end() -> usize {
+    layout::conf_end()
+}
+
+/// 池里的页数。8 GiB 布局下是 `0xFC000` = 1,032,192。
+pub fn pool_pages() -> usize {
+    (pool_end() - pool_base()) / PAGE_SIZE
+}
+
+/// 池内页号 → 物理地址。
+pub fn page_address(index: usize) -> usize {
+    pool_base() + index * PAGE_SIZE
+}
+
+/// 物理地址 → 池内页号；不在池里则返回 `None`。
+pub fn page_index(address: usize) -> Option<usize> {
+    if address < pool_base() || address >= pool_end() {
+        return None;
+    }
+    Some((address - pool_base()) / PAGE_SIZE)
+}
+
+/// 位图需要多少个 `u64`。1,032,192 页正好是 16,128 个字（没有尾巴）。
+pub fn bitmap_words(pages: usize) -> usize {
+    pages.div_ceil(u64::BITS as usize)
+}
+
+/// 位图占多少字节。
+pub fn bitmap_bytes(pages: usize) -> usize {
+    bitmap_words(pages) * size_of::<u64>()
+}
+
+/// `PageInfo` 数组占多少字节。
+pub fn ledger_bytes(pages: usize) -> usize {
+    pages * size_of::<PageInfo>()
+}
+
+/// 元数据合计占多少字节（位图 + `PageInfo` 数组）。
+pub fn metadata_bytes(pages: usize) -> usize {
+    bitmap_bytes(pages) + ledger_bytes(pages)
+}
+
+/// 元数据需要多少个 4 KiB 页（向上取整）——`linker.ld` 要按这个数预留。
+pub fn metadata_pages(pages: usize) -> usize {
+    metadata_bytes(pages).div_ceil(PAGE_SIZE)
+}
+
+/// 空闲位图：一位一页，`1` = 已分配。
+///
+/// 只借用存储、不拥有存储——存储由启动期从预留区切出来（那一步还没写）。
+pub struct Bitmap<'a> {
+    words: &'a mut [u64],
+    /// 有效位数（= 池页数）。最后一个字里可能有多余的位，编码时视为"已分配"，
+    /// 这样 `find_contiguous` 永远不会分到池外。
+    bits: usize,
+}
+
+impl<'a> Bitmap<'a> {
+    /// 用一个 `&mut [u64]` 建位图。`bits` 是池页数。
+    ///
+    /// 未使用的尾位会被置成"已分配"，避免将来的连续分配扫出池外。
+    pub fn new(words: &'a mut [u64], bits: usize) -> Self {
+        let mut bitmap = Self { words, bits };
+        bitmap.mask_tail();
+        bitmap
+    }
+
+    /// 有效位数（池页数）。
+    pub fn len(&self) -> usize {
+        self.bits
+    }
+
+    /// 是否全空闲（启动期写完账本后应当为真）。
+    pub fn is_all_free(&self) -> bool {
+        self.words.iter().all(|word| *word == 0)
+    }
+
+    /// 第 `index` 页是否已分配。池外一律视为已分配。
+    pub fn is_allocated(&self, index: usize) -> bool {
+        if index >= self.bits {
+            return true;
+        }
+        self.words[index / u64::BITS as usize] & (1 << (index % u64::BITS as usize)) != 0
+    }
+
+    /// 标记已分配。
+    pub fn mark_allocated(&mut self, index: usize) {
+        if index >= self.bits {
+            return;
+        }
+        self.words[index / u64::BITS as usize] |= 1 << (index % u64::BITS as usize);
+    }
+
+    /// 标记空闲。
+    pub fn mark_free(&mut self, index: usize) {
+        if index >= self.bits {
+            return;
+        }
+        self.words[index / u64::BITS as usize] &= !(1 << (index % u64::BITS as usize));
+    }
+
+    /// 已分配的页数（popcount 之和）。
+    pub fn count_allocated(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
+    /// 从 `start` 开始找 `count` 个连续空闲页，返回首页号。
+    ///
+    /// 先按位逐页扫——清晰、不会错；等真的成为瓶颈再改成按字的前缀/后缀零计数。
+    /// （当前没有任何调用方，性能不是这一步的问题。）
+    pub fn find_contiguous_free(&self, start: usize, count: usize) -> Option<usize> {
+        if count == 0 || count > self.bits {
+            return None;
+        }
+        let last_start = self.bits - count;
+        let mut index = start;
+        while index <= last_start {
+            if self.is_allocated(index) {
+                index += 1;
+                continue;
+            }
+            // 从 index 起往后数连续空闲页。
+            let mut run = 1;
+            while run < count && !self.is_allocated(index + run) {
+                run += 1;
+            }
+            if run == count {
+                return Some(index);
+            }
+            index += run;
+        }
+        None
+    }
+
+    /// 把最后一个字里超出 `bits` 的尾位置成"已分配"。
+    fn mask_tail(&mut self) {
+        let tail = self.bits % u64::BITS as usize;
+        if tail == 0 {
+            return;
+        }
+        if let Some(last) = self.words.last_mut() {
+            // 保留低 `tail` 位，其余置 1。
+            let keep = (1u64 << tail) - 1;
+            *last = (*last & keep) | !keep;
+        }
     }
 }
