@@ -20,13 +20,21 @@ const VERSION: usize = 0x004;
 const WIN_BASE: usize = 0x010;
 const WIN_SIZE: usize = 0x018;
 const MAX_BLOCK: usize = 0x020;
+const STATE: usize = 0x028;
 const BLOCK_SIZE: usize = 0x100;
 const MODE: usize = 0x118;
+const ENABLE: usize = 0x208;
 const STAT_ACCESS: usize = 0x300;
 const STAT_STORE: usize = 0x308;
 
 const MAGIC_VALUE: u32 = 0x4f52_414d;
 const VERSION_VALUE: u32 = 1;
+
+#[cfg(feature = "oram-smoke")]
+fn cfg_write(offset: usize, value: u32) {
+    // SAFETY: 配置页是一页 MMIO；偏移由本模块的常量给出。
+    unsafe { write_volatile((layout::oram_cfg_start() + offset) as *mut u32, value) }
+}
 
 fn cfg_read(offset: usize) -> u32 {
     // SAFETY: 配置页是一页 MMIO，偏移由本模块的常量给出；volatile 防止被优化掉。
@@ -86,6 +94,16 @@ pub fn smoke_test() {
     if failed > 0 {
         crate::halt();
     }
+
+    // 状态机：auto-enable 启动后应当是 ACTIVE；绕一圈 CONFIGURED 再回来。
+    let state = cfg_read(STATE);
+    check!("初始状态 ACTIVE（auto-enable）", state == 2, state);
+    cfg_write(ENABLE, 0);
+    let state = cfg_read(STATE);
+    check!("ENABLE=0 → CONFIGURED", state == 1, state);
+    cfg_write(ENABLE, 1);
+    let state = cfg_read(STATE);
+    check!("ENABLE=1 → ACTIVE", state == 2, state);
 
     let mode = cfg_read(MODE);
     crate::println!(
