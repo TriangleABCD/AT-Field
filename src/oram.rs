@@ -71,17 +71,9 @@ pub fn smoke_test() {
     let base_lo = cfg_read(WIN_BASE) as usize;
     let base_hi = cfg_read(WIN_BASE + 4) as usize;
     let base = base_lo | (base_hi << 32);
-    check!(
-        "窗口基址与设备一致",
-        base == layout::oram_win_start(),
-        base
-    );
+    check!("窗口基址与设备一致", base == layout::oram_win_start(), base);
     let size = cfg_read(WIN_SIZE) as usize;
-    check!(
-        "窗口大小与设备一致",
-        size == layout::oram_win_size(),
-        size
-    );
+    check!("窗口大小与设备一致", size == layout::oram_win_size(), size);
 
     let block_size = cfg_read(BLOCK_SIZE) as usize;
     check!(
@@ -90,11 +82,7 @@ pub fn smoke_test() {
         block_size
     );
     let max_block = cfg_read(MAX_BLOCK) as usize;
-    check!(
-        "块大小不超过 MAX_BLOCK",
-        block_size <= max_block,
-        max_block
-    );
+    check!("块大小不超过 MAX_BLOCK", block_size <= max_block, max_block);
     if failed > 0 {
         crate::halt();
     }
