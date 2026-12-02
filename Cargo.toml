@@ -13,3 +13,9 @@ resolver = "3"
 [dependencies]
 # 无锁 once-cell（启动期安装 console 后端用）；后续 hart/TVM 状态也会需要
 spin = { version = "0.12", default-features = false, features = ["once", "mutex", "spin_mutex"] }
+
+[features]
+default = []
+# 把 ORAM 冒烟自检编进镜像。仅供调试：开着时测试代码属于被测镜像，
+# 不进信任根。打开方式：ATFIELD_FEATURES=oram-smoke ./run_cove/build.sh
+oram-smoke = []

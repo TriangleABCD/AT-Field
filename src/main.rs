@@ -17,6 +17,8 @@ mod console;
 mod fdt;
 mod hart;
 mod layout;
+#[cfg(feature = "oram-smoke")]
+mod oram;
 mod page_info;
 mod pmp;
 mod trap;
@@ -106,6 +108,12 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
         // 向代码区（`L=1 RX`）写一字节：期望 store/AMO access fault。
         trap::probe_write_to_code(layout::conf_start());
     }
+
+    // ORAM 单元的冒烟自检。放在装链之后：那时配置页已切为 M-only，
+    // 窗口仍在页池里（无匹配条目 + MMWP=0 → M 可访问），正好能验证最终配置。
+    #[cfg(feature = "oram-smoke")]
+    oram::smoke_test();
+
     trap::restore(saved_mtvec);
 
     Ok(())

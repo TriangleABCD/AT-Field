@@ -33,7 +33,7 @@ SECTIONS
      * 且**只能在本文档里定义一次**：pmp.rs 从 `.conf_limits` 读，不自己写一份。
      * 改容量只改这里，然后两侧重新构建（QEMU 内存大小必须跟着改）。 */
     PROVIDE(_conf_start = 0x180000000);                   /* = 镜像起点 */
-    PROVIDE(_code_region_end = _conf_start + 0x4000);     /* 16 KiB：代码区（RX） */
+    PROVIDE(_code_region_end = _conf_start + 0x8000);     /* 32 KiB：代码区（RX） */
     PROVIDE(_tsm_data_end = _conf_start + 0x4000000);     /* 64 MiB：数据/栈/堆（RW） */
     PROVIDE(_conf_end = 0x280000000);                     /* RAM 顶（-m 8G） */
 
@@ -79,8 +79,10 @@ SECTIONS
     }
 
     /* 把可写段推到代码区之外：PMP 的代码区是 RX（不可写），而 .rodata 还在里面；
-     * 从 .data 开始必须越过 `_code_region_end`，否则写 .data 会被自己的 PMP 拦住。 */
-    . = ALIGN(0x4000);
+     * 从 .data 开始必须越过 `_code_region_end`，否则写 .data 会被自己的 PMP 拦住。
+     * 直接钉到 `_code_region_end`（而不是 ALIGN(0x4000)）：代码区一涨，
+     * ALIGN 可能落在 RX 区内部，.data 会变成不可写。 */
+    . = _code_region_end;
 
     .data : {
         *(.sdata .sdata.*)

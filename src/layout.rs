@@ -80,6 +80,35 @@ pub fn heap_start() -> usize {
     limits().heap_start
 }
 
+/// ORAM 单元配置页的基址（QEMU `virt` 的 MMIO，**不属于**上面的机密区布局）。
+///
+/// 必须与 `hw/riscv/virt.c` 的 `VIRT_ORAM` 一致。它落在低端 MMIO 里，默认被
+/// “共享数据”条目覆盖；`pmp.rs` 会把它从那条里切出来、单独给一条 M-only 条目——
+/// 否则宿主（S/U）写得了 ORAM 的使能位。
+pub fn oram_cfg_start() -> usize {
+    0x0302_0000
+}
+
+/// ORAM 配置页的终点（一页）。
+pub fn oram_cfg_end() -> usize {
+    oram_cfg_start() + 0x1000
+}
+
+/// ORAM 受保护窗口的基址：TSM 数据区的末端、TVM 页池的起点。
+///
+/// 必须与 `hw/riscv/virt.c` 里 `oram_win = dram_base + ram_size/2 + 64 MiB`
+/// 一致。**不能放在 RAM 末尾**：QEMU 把 DTB 放在那里，窗口会把它吞掉。
+///
+/// 窗口落在 TVM 页池里：M 态因为“无匹配条目 + MMWP=0”可以访问，S/U 默认拒绝。
+pub fn oram_win_start() -> usize {
+    conf_start() + 0x0400_0000
+}
+
+/// ORAM 受保护窗口的大小。
+pub fn oram_win_size() -> usize {
+    32 * 1024 * 1024
+}
+
 /// 打印一次地址空间的三段划分（启动期用，便于和 PMP 表对照）。
 pub fn report() {
     crate::println!(

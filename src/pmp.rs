@@ -4,10 +4,11 @@
 //!
 //! ## 语义选择
 //!
-//! 走**经典语义**（`mseccfg` 一个字段都不写）：`L=1` 对 M 模式也强制、对 S/U
-//! 拒绝、并锁死；`L=0` 只约束 S/U，M 模式无视。这样 M 与 S/U 可以共享区间
-//! （串口、共享页都靠它），而"宿主对机密区零访问"由 `L=1` 独占地实现。
-//! 否决 Smepmp 的理由见 `docs/decisions/2026-11-18-classic-pmp-over-smepmp.md`。
+//! 走 **Smepmp**（`mseccfg.MML = 1`）：此时 `L/R/W/X` 按 `norm:mml_truth_table`
+//! 重新解释，`L=1` 才是“M 独占、S/U 拒绝、并锁死”。经典语义下 `L=1` 只是
+//! “RWX 对 M 也生效”，S/U 照旧按 RWX 放行——2026-11-18 实测过（longinus 在 S 态
+//! 读通了机密区），所以那套方案被推翻。经过见
+//! `docs/decisions/2026-11-18-smepmp-required.md`。
 //!
 //! ## 分区（常量在 `linker.ld`，这里只读符号）
 //!
@@ -18,18 +19,24 @@
 //!                                        └ TVM 页池（到 _conf_end，v0 不开条目）
 //! ```
 //!
-//! ## 为什么只重建 6 号以后的条目
+//! ## 重建哪几条
 //!
-//! 固件（RustSBI）已经铺好了 0..5：MMIO、固件 `.text`/`.rodata`/`.data`，以及
-//! 6 号那条"宿主 RAM 全给 RWX"。我们不需要知道固件各区间的具体地址，只要
-//! **把 6 号的上界从 RAM 顶收窄到机密区起点**，再往后接自己的条目即可。
+//! 固件（RustSBI）铺好了 0..5：低端 MMIO、固件 `.text`/`.rodata`/`.data`。
+//! 我们要改两类：
+//!
+//! 1. **0..2**：固件把整个低端 MMIO 给了一条“共享”条目；ORAM 的配置页落在里面，
+//!    那就等于宿主也能写它的使能位。所以把它切成三段——
+//!    `[0, cfg)` 共享、`[cfg, cfg_end)` **M 独占**、`[cfg_end, 固件起点)` 共享。
+//!    条目 0 的 TOR 下界按规范取 0，所以它必须是真条目（不再当锚）。;
+//! 2. **6..10**：6 号从“宿主 RAM 到 RAM 顶”收窄到机密区起点，7/8 是 TSM 自己的
+//!    代码与数据，9/10 暂不开（页池靠“无匹配 + MMWP=0”对 M 开放、对 S/U 默认拒绝）。
 //!
 //! 顺序不能乱（`L=1` 一写就锁死，锁住的条目连 `pmpaddr` 都改不了）：
 //!
 //! ```text
-//! 1. 写全部 pmpaddr6..10    ← 此刻还没有 L=1 条目，随便改
-//! 2. 写 pmpcfg0             ← 一次让 6/7 生效，其中 7 号变 L=1 并锁死
-//! 3. 写 pmpcfg2             ← 8/9/10 号（8 号也是 L=1）
+//! 1. 写 pmpaddr0/1 与 6..10   ← 此刻还没有 L=1 条目，随便改
+//! 2. 写 pmpcfg0                ← 一次让 0..8 生效，其中 1/3/4/5/7 变 L=1 并锁死
+//! 3. 写 pmpcfg2                ← 8 号也是 L=1
 //! ```
 
 use core::arch::asm;
@@ -88,9 +95,9 @@ const TOR_FIELD: usize = 0x08;
 /// "S/U 独占、M 拒绝"，固件自己立刻失去 `.text`/`.data`/MMIO。所以必须一次性
 /// 重写整条链。
 const ENCODINGS: [usize; 16] = [
-    /* 0  链锚（永不匹配）        */ 0x00,
-    /* 1  MMIO（UART/CLINT/PLIC） */ smepmp::SHARED_RW | TOR_FIELD,
-    /* 2  空区间（只为链锚）      */ 0x00,
+    /* 0  低端 MMIO 前段 [0, cfg)     */ smepmp::SHARED_RW | TOR_FIELD,
+    /* 1  ORAM 配置页（M 独占）       */ smepmp::M_ONLY_RW | TOR_FIELD,
+    /* 2  低端 MMIO 后段 [cfg_end, 固件) */ smepmp::SHARED_RW | TOR_FIELD,
     /* 3  固件 .text              */ smepmp::M_ONLY_RX | TOR_FIELD,
     /* 4  固件 .rodata            */ smepmp::M_ONLY_R | TOR_FIELD,
     /* 5  固件 .data/.bss/栈      */ smepmp::M_ONLY_RW | TOR_FIELD,
@@ -267,24 +274,27 @@ pub fn report() {
 /// **失败一律停机**：这是论文的附带实现，不做部分可用性处理——任何一步对不上，
 /// 说明隔离已经不可信，继续跑没有意义，直接停在这里让现象可见。
 fn program_chain(verbose: bool) {
-    // 前置校验：固件的 6 号条目应当是"宿主 RAM RWX、L=0、上界 = RAM 顶"。
-    // 不满足说明固件链条的形状变了，我们对 pmpaddr 1..5 的复用假设不再成立。
+    // 前置校验：固件的 6 号条目应当是"宿主 RAM RWX、L=0、上界 = RAM 顶"，
+    // 且 2 号的上界（= 固件起点）要大于 ORAM 配置页的终点，否则切不出来三段。
     const HOST_RAM: usize = 6;
     let host_ram_cfg = entry_at(HOST_RAM, read_csr!("0x3a0"), read_csr!("0x3a2"));
     let host_ram_top = read_csr!("0x3b6") << 2;
+    let firmware_start = read_csr!("0x3b2") << 2;
     if host_ram_cfg.match_mode != Match::Tor
         || host_ram_cfg.locked
         || !(host_ram_cfg.read && host_ram_cfg.write && host_ram_cfg.execute)
         || host_ram_top != crate::layout::conf_end()
+        || firmware_start <= crate::layout::oram_cfg_end()
     {
         crate::println!(
-            "\x1b[31m!! PMP: 固件链条形状不符预期（entry {} A={} {} L={} top={:#x}，期望 TOR RWX L=0 top={:#x}）\x1b[0m",
+            "\x1b[31m!! PMP: 固件链条形状不符预期（entry {} A={} {} L={} top={:#x}，期望 TOR RWX L=0 top={:#x}；固件起点={:#x}）\x1b[0m",
             HOST_RAM,
             host_ram_cfg.match_mode.name(),
             host_ram_cfg.semantics(),
             host_ram_cfg.locked as u8,
             host_ram_top,
-            crate::layout::conf_end()
+            crate::layout::conf_end(),
+            firmware_start
         );
         crate::halt();
     }
@@ -299,7 +309,10 @@ fn program_chain(verbose: bool) {
     // 1. 先置 RLB=1：允许改锁定条目，也给"MML=1 之后再写带 X 的 M-only 条目"留窗口。
     write_mseccfg(MSECCFG_RLB);
 
-    // 2. 写 6..10 的 pmpaddr（1..5 沿用固件铺好的，地址不需要我们知道）。
+    // 2. 写 0/1 与 6..10 的 pmpaddr（2..5 沿用固件铺好的，地址不需要我们知道）。
+    //    0 号是 TOR 下界、1 号把低端 MMIO 切成两段，中间那段就是 ORAM 配置页。
+    write_csr!("0x3b0", crate::layout::oram_cfg_start() >> 2); // 0: [0, cfg) 的上界
+    write_csr!("0x3b1", crate::layout::oram_cfg_end() >> 2); // 1: 配置页的上界
     write_csr!("0x3b6", crate::layout::conf_start() >> 2); // 6: 宿主 RAM 止于机密区
     write_csr!("0x3b7", crate::layout::code_region_end() >> 2); // 7: TSM 代码区终点
     write_csr!("0x3b8", crate::layout::tsm_data_end() >> 2); // 8: TSM 数据区终点
