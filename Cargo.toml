@@ -19,3 +19,6 @@ default = []
 # 把 ORAM 冒烟自检编进镜像。仅供调试：开着时测试代码属于被测镜像，
 # 不进信任根。打开方式：ATFIELD_FEATURES=oram-smoke ./run_cove/build.sh
 oram-smoke = []
+# 把页池分配接口的自检编进镜像（M3）。同样只在调试时开：
+# ATFIELD_FEATURES=mem-smoke ./run_cove/build.sh
+mem-smoke = []

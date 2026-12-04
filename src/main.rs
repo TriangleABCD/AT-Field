@@ -21,8 +21,8 @@ mod mem;
 #[cfg(feature = "oram-smoke")]
 mod oram;
 mod page_info;
-mod pool;
 mod pmp;
+mod pool;
 mod trap;
 mod uart;
 
@@ -100,6 +100,11 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
     // seal 之后运行期零动态分配：再有人要分配就是编程错误，直接停机。
     mem::seal();
     mem::report();
+
+    // 页池分配接口自检（调试镜像）：ATFIELD_FEATURES=mem-smoke ./run_cove/build.sh
+    // 放在 seal 之后：页分配走的是池（位图 + 台账），与启动期堆无关，不受 seal 影响。
+    #[cfg(feature = "mem-smoke")]
+    pool::smoke_test();
 
     fdt::report(fdt);
 

@@ -122,6 +122,14 @@ pub enum PageError {
     NotAllocated,
     /// 页没有被标记为已映射。
     NotMapped,
+    /// 请求的页数非法（0，或超过整个池）。
+    InvalidRequest,
+    /// 池里没有这么多**连续**空闲页。
+    OutOfMemory,
+    /// 回收时给的 owner 与账本不符（页属于别人）。
+    OwnerMismatch,
+    /// 账本还没初始化（启动期没跑到 `pool::init`）。
+    NotReady,
 }
 
 /// 一个机密页的账本记录。**2 字节**，数组下标 = 池内页号。
@@ -136,6 +144,17 @@ pub struct PageInfo {
 const _: () = assert!(core::mem::size_of::<PageInfo>() == 2);
 
 impl PageInfo {
+    /// 池里"未分配、但内容不可信"的初值（`Free(dirty)`）。
+    ///
+    /// 池内存在镜像之外，上电内容不确定，所以**默认必须是脏的**：第一次分配
+    /// 一定先清零再记账。这就是"给 TVM 的页从拿到起就是零页"的起点。
+    pub const fn free_dirty() -> Self {
+        Self {
+            owner: 0,
+            flags: flags::DIRTY,
+        }
+    }
+
     /// 池里"未分配且干净"的初值。
     ///
     /// 池的初始状态由启动期一次性写满（`dirty = 0` 意味着"启动期清零策略"）；
