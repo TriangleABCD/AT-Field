@@ -48,6 +48,12 @@ SECTIONS
     /* ③ 运行期区起点（堆从这里往上长，到 _tsm_data_end 为止）。 */
     PROVIDE(_heap_start = _hart_area_end);
 
+    /* ORAM 受保护窗口：32 MiB，落在页池的地址区间里，但由设备接管、**不进页账本**。
+     * 所以池起点上移一个窗口；池页数 = 0xFA000 = 1,024,000。
+     * 与 layout.rs 的 oram_win_start()/oram_win_size() 必须一致（有 ASSERT 兜底）。 */
+    PROVIDE(_oram_win_size = 0x2000000);
+    PROVIDE(_pool_start = _tsm_data_end + _oram_win_size);
+
     . = _conf_start;
 
     .text : {
@@ -75,6 +81,7 @@ SECTIONS
         QUAD(_hart_area_start)
         QUAD(_hart_stride)
         QUAD(_heap_start)
+        QUAD(_pool_start)
         . = ALIGN(8);
     }
 
@@ -118,8 +125,8 @@ SECTIONS
     /* 编译期护栏：入口必须是机密区的第一个字节，宿主固件才敢按常量跳。 */
     ASSERT(_start == _conf_start, "AT Field entry must sit at the confidential region base")
 
-    /* 代码区必须装得下 .text + .rodata + .conf_limits（7 个 QUAD = 56 字节）。 */
-    ASSERT(_conf_limits + 56 <= _code_region_end,
+    /* 代码区必须装得下 .text + .rodata + .conf_limits（8 个 QUAD = 64 字节）。 */
+    ASSERT(_conf_limits + 64 <= _code_region_end,
            "AT Field .conf_limits escaped the RX region (_code_region_end)")
 
     /* 镜像（.data/.bss）不能越过每-hart 区的起点，否则清 .bss 会打到栈/状态。 */
@@ -138,6 +145,17 @@ SECTIONS
     /* 分区顺序必须严格递增，TOR 链才成立。 */
     ASSERT(_conf_start < _code_region_end, "code region must be non-empty")
     ASSERT(_code_region_end < _tsm_data_end, "TSM data region must be non-empty")
-    ASSERT(_tsm_data_end < _conf_end, "TVM pool must be non-empty")
+    ASSERT(_tsm_data_end < _pool_start, "the ORAM window must sit above the TSM data region")
+    ASSERT(_pool_start < _conf_end, "TVM pool must be non-empty")
+    ASSERT(_pool_start == _tsm_data_end + 0x2000000,
+           "pool start must skip the 32 MiB ORAM window (layout.rs oram_win_size)")
+
+    /* 账本预算（链接期就失败，不要等启动到一半）：
+     *   台账 = 每页 2 B；位图 = 每 64 页 8 B。
+     * 两者都要从启动期堆里切出来。改 PageInfo 大小 / 池范围 / _tsm_data_end 时先撞这里。 */
+    ASSERT(((_conf_end - _pool_start) / 0x1000) * 2
+           + (((_conf_end - _pool_start) / 0x1000 + 63) / 64) * 8
+           <= _tsm_data_end - _heap_start,
+           "page ledger + bitmap must fit in the TSM heap")
 
 }

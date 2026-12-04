@@ -12,8 +12,9 @@
 //!
 //! ## 为什么是 2 字节
 //!
-//! 池是 `[conf_start + 64 MiB, conf_end)` = `0xFC00_0000` 字节 = **1,032,192 页**，
-//! 每页一条记录，所以**每个字节都是 1 MiB**。1,032,192 刚好小于 2²⁰，池内页号 20 位够用。
+//! 池是 `[conf_start + 96 MiB, conf_end)` = `0xFA00_0000` 字节 = **1,024,000 页**
+//! （起点跳过了 32 MiB 的 ORAM 窗口，见 `2026-12-04-memory-management-v0.md`）。
+//! 每页一条记录，2 B/页，所以台账是 2,048,000 B。1,024,000 小于 2²⁰，池内页号 20 位够用。
 //!
 //! ## 只有两个字段
 //!
@@ -242,9 +243,9 @@ impl PageInfo {
     }
 }
 
-/// 池的起始物理地址（= `tsm_data_end`，TSM 自有内存与页池的分界）。
+/// 池的起始物理地址（TSM 自有内存 + ORAM 窗口之后；窗口不进账本）。
 pub fn pool_base() -> usize {
-    layout::tsm_data_end()
+    layout::pool_start()
 }
 
 /// 池的结束物理地址（= `conf_end`，RAM 顶）。
@@ -252,7 +253,7 @@ pub fn pool_end() -> usize {
     layout::conf_end()
 }
 
-/// 池里的页数。8 GiB 布局下是 `0xFC000` = 1,032,192。
+/// 池里的页数。8 GiB 布局下是 `0xFA000` = 1,024,000（已跳过 32 MiB 窗口）。
 pub fn pool_pages() -> usize {
     (pool_end() - pool_base()) / PAGE_SIZE
 }
@@ -270,7 +271,7 @@ pub fn page_index(address: usize) -> Option<usize> {
     Some((address - pool_base()) / PAGE_SIZE)
 }
 
-/// 位图需要多少个 `u64`。1,032,192 页正好是 16,128 个字（没有尾巴）。
+/// 位图需要多少个 `u64`。1,024,000 页正好是 16,000 个字（没有尾巴）。
 pub fn bitmap_words(pages: usize) -> usize {
     pages.div_ceil(u64::BITS as usize)
 }

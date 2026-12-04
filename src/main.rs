@@ -17,9 +17,11 @@ mod console;
 mod fdt;
 mod hart;
 mod layout;
+mod mem;
 #[cfg(feature = "oram-smoke")]
 mod oram;
 mod page_info;
+mod pool;
 mod pmp;
 mod trap;
 mod uart;
@@ -89,6 +91,15 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
         (stack_high - stack_low) / 1024
     );
     layout::report();
+
+    // 内存管理 M1/M2：启动期堆 → 池台账。这里只有预留、初始化与自检——
+    // 分配/释放接口（M3）与清零策略（M4）还没写。
+    mem::init();
+    pool::init();
+    pool::report();
+    // seal 之后运行期零动态分配：再有人要分配就是编程错误，直接停机。
+    mem::seal();
+    mem::report();
 
     fdt::report(fdt);
 
@@ -231,7 +242,7 @@ fn clear_bss_once() {
     BSS_STATE.store(BSS_CLEARED, Ordering::Release);
 }
 
-fn halt() -> ! {
+pub(crate) fn halt() -> ! {
     loop {
         // SAFETY: 纯空闲等待，无内存副作用。
         unsafe { core::arch::asm!("wfi", options(nomem, nostack)) }

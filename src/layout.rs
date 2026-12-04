@@ -12,8 +12,9 @@
 //!            │    8 格 × (32 KiB 栈 + 4 KiB 状态)            │
 //! +0x5_8000  ├───────────────────────────────────────────────┤
 //!            │ ③ 运行期区                                    │
-//!            │    TSM 堆 → 到 +64 MiB 为止                   │
-//! +0x0400_0000│   TVM 机密页池（v1 才开 PMP 条目）           │  PMP 9
+//!            │    TSM 启动期堆 → 到 +64 MiB 为止             │
+//! +0x0400_0000│   ORAM 窗口 32 MiB（设备接管，不进账本）      │  PMP 9
+//! +0x0600_0000│   TVM 机密页池（v1 才开 PMP 条目）           │  PMP 9
 //! conf_end   └───────────────────────────────────────────────┘
 //! ```
 //!
@@ -32,10 +33,11 @@ struct Limits {
     hart_area_start: usize,
     hart_stride: usize,
     heap_start: usize,
+    pool_start: usize,
 }
 
 unsafe extern "C" {
-    /// `linker.ld` 的 `.conf_limits`：上面七个 `usize` 的快照。
+    /// `linker.ld` 的 `.conf_limits`：上面八个 `usize` 的快照。
     static _conf_limits: Limits;
 }
 
@@ -78,6 +80,14 @@ pub fn hart_stride() -> usize {
 /// ③ 运行期堆的起点；堆向上生长到 [`tsm_data_end`]。
 pub fn heap_start() -> usize {
     limits().heap_start
+}
+
+/// TVM 页池的起点（= [`tsm_data_end`] + ORAM 窗口）。
+///
+/// 窗口那 32 MiB 落在页池的地址区间里，但由设备接管、**不进页账本**——
+/// 所以池从这里开始，`pool_pages()` 也就比"整段"少 8,192 页。
+pub fn pool_start() -> usize {
+    limits().pool_start
 }
 
 /// ORAM 单元配置页的基址（QEMU `virt` 的 MMIO，**不属于**上面的机密区布局）。
@@ -124,9 +134,19 @@ pub fn report() {
         hart_stride()
     );
     crate::println!(
-        "MEM: ③ 运行期 [{:#x}, {:#x})  堆 + TVM 页池，机密区止于 {:#x}",
+        "MEM: ③ 启动期堆 [{:#x}, {:#x})（seal 后不再增长）",
         heap_start(),
-        tsm_data_end(),
+        tsm_data_end()
+    );
+    crate::println!(
+        "MEM: ORAM 窗口 [{:#x}, {:#x})  32 MiB，设备接管，不进页账本",
+        oram_win_start(),
+        oram_win_start() + oram_win_size()
+    );
+    crate::println!(
+        "MEM: TVM 页池 [{:#x}, {:#x})  机密区止于 {:#x}",
+        pool_start(),
+        conf_end(),
         conf_end()
     );
 }
