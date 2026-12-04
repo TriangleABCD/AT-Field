@@ -33,10 +33,11 @@ SECTIONS
      * 且**只能在本文档里定义一次**：pmp.rs 从 `.conf_limits` 读，不自己写一份。
      * 改容量只改这里，然后两侧重新构建（QEMU 内存大小必须跟着改）。 */
     PROVIDE(_conf_start = 0x180000000);                   /* = 镜像起点 */
-    /* 代码区（RX）40 KiB。原来是 32 KiB，加满调试 feature（`mem-smoke` 的 25 项自检 +
-     * `tvm_pmp` 的预算打印）之后 `.eh_frame` 越过了 32 KiB 上限，链接直接失败。
-     * 每-hart 区固定在 +0x10000，中间那 24 KiB 本来就没用，正好给代码区吃。 */
-    PROVIDE(_code_region_end = _conf_start + 0xa000);     /* 40 KiB：代码区（RX） */
+    /* 代码区（RX）64 KiB。16 KiB → 32 KiB → 40 KiB → 64 KiB，每次都是被 .rodata
+     * （自检提示字符串）顶出去。64 KiB 之后给数据区也留了 64 KiB：
+     * 三段现在是 [+0, +0x1_0000) 代码 RX / [+0x1_0000, +0x2_0000) 数据 RW /
+     * 从 +0x2_0000 起是每-hart 区。 */
+    PROVIDE(_code_region_end = _conf_start + 0x10000);    /* 64 KiB：代码区（RX） */
     PROVIDE(_tsm_data_end = _conf_start + 0x4000000);     /* 64 MiB：数据/栈/堆（RW） */
     PROVIDE(_conf_end = 0x280000000);                     /* RAM 顶（-m 8G） */
 
@@ -46,7 +47,7 @@ SECTIONS
     PROVIDE(_hart_state_size = 0x1000);                   /* 4 KiB */
     PROVIDE(_hart_stride = _stack_per_hart + _hart_state_size);   /* 0x9000 */
     PROVIDE(_hart_capacity = 8);
-    PROVIDE(_hart_area_start = _conf_start + 0x10000);
+    PROVIDE(_hart_area_start = _conf_start + 0x20000);
     PROVIDE(_hart_area_end = _hart_area_start + _hart_capacity * _hart_stride);
     /* ③ 运行期区起点（堆从这里往上长，到 _tsm_data_end 为止）。 */
     PROVIDE(_heap_start = _hart_area_end);
@@ -139,7 +140,7 @@ SECTIONS
     /* 分段必须相接且都在机密区内。 */
     ASSERT(_hart_area_end == _heap_start, "per-hart area must end where the heap starts")
     ASSERT(_heap_start < _tsm_data_end, "runtime heap must be non-empty")
-    ASSERT(_conf_start + 0x10000 == _hart_area_start, "per-hart area must follow the image")
+    ASSERT(_conf_start + 0x20000 == _hart_area_start, "per-hart area must follow the image")
     /* 这三个值在 start.S 里以 `.equ` 重复了一遍（`li` 不能吃符号），这里绑死。 */
     ASSERT(_hart_capacity == 8, "hart capacity must match start.S (HART_CAPACITY)")
     ASSERT(_hart_stride == 0x9000, "hart stride must match start.S (HART_STRIDE)")

@@ -5,7 +5,7 @@
 //! 一个运行于 RISC-V M 模式的 TSM：以 PMP 划出机密域，使宿主无法触及域内内存，
 //! 并让该域的静态配置可被外部验证。
 //!
-//! 启动模型：**由宿主固件（RustSBI）在自己的初始化流程中逐 hart 调用**，
+//! 启动模型：**由宿主固件（RustSBI）在自己的初始化流程中逐 hart 调用**。
 //! 不是冷启动。入口见 `src/start.S`：它保存调用者的 `ra`/`sp`/`gp`/`s0`，
 //! 切到 AT Field 自己的环境，按 `a1` 的角色分派到 [`_primary_main`] 或
 //! [`_secondary_main`]，然后原样返回。
@@ -16,6 +16,7 @@
 mod console;
 mod fdt;
 mod hart;
+mod init;
 mod layout;
 mod mem;
 #[cfg(feature = "oram-smoke")]
@@ -92,6 +93,11 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
         (stack_high - stack_low) / 1024
     );
     layout::report();
+    fdt::report(fdt);
+
+    // 第 2 步：解析设备树（只认 v17 的 size_dt_struct，不信 totalsize）+ 能力校验。
+    // 放在建堆之前：内存图与能力都该"先确认再使用"。
+    init::report(fdt);
 
     // 内存管理 M1/M2：启动期堆 → 池台账。这里只有预留、初始化与自检——
     // 分配/释放接口（M3）与清零策略（M4）还没写。
@@ -106,8 +112,6 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
     // 放在 seal 之后：页分配走的是池（位图 + 台账），与启动期堆无关，不受 seal 影响。
     #[cfg(feature = "mem-smoke")]
     pool::smoke_test();
-
-    fdt::report(fdt);
 
     // 先装临时向量，再动任何 CSR/条目：万一 `mseccfg` 不存在或配置写坏，
     // 能打印出原因而不是整机卡死。
