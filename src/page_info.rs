@@ -122,6 +122,9 @@ pub enum PageError {
     NotAllocated,
     /// 页没有被标记为已映射。
     NotMapped,
+    /// 页仍映射在 TVM 页表里，必须先 [`PageInfo::unmap`] 再回收
+    /// （TVM 销毁走 `pool::free_all_of`，由它负责先解映射）。
+    StillMapped,
     /// 请求的页数非法（0，或超过整个池）。
     InvalidRequest,
     /// 池里没有这么多**连续**空闲页。
@@ -241,11 +244,14 @@ impl PageInfo {
     /// `Allocated(tvm)` → `Free(dirty)`。
     ///
     /// 不清零、也不保留 `mapped`/`structure`——内容已不可信，交给 [`Self::zeroed`] 处理。
-    /// 调用方若在页仍映射时就回收，会在这里丢掉 `mapped` 痕迹，所以**回收前必须先
-    /// [`Self::unmap`]**（现在没有守卫强制，等接入页表后补 assert）。
+    /// **仍映射的页拒绝回收**（[`PageError::StillMapped`]）：先 [`Self::unmap`]。
+    /// 这条守卫让"页表里还指着的页被回收掉"变成错误而不是静默的悬空引用。
     pub fn release(&mut self) -> Result<(), PageError> {
         if self.is_free() {
             return Err(PageError::NotAllocated);
+        }
+        if self.is_mapped() {
+            return Err(PageError::StillMapped);
         }
         self.owner = 0;
         self.flags = flags::DIRTY;

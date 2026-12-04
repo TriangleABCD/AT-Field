@@ -4,7 +4,8 @@
 //!
 //! - **M2**：从启动期堆切出 `PageInfo` 数组与空闲位图、初始化、自检静态不变量；
 //! - **M3**：`alloc_pages` / `free_pages` / `pages_of` —— 按连续页分配、按 owner 归属、
-//!   分配时清零。
+//!   分配时清零；
+//! - **M4**：`mark_mapped` / `unmap_pages` / `free_all_of` —— 映射守卫与销毁路径。
 //!
 //! 设计见 `docs/decisions/2026-12-04-memory-management-v0.md`。三条不变量：
 //!
@@ -120,6 +121,86 @@ impl Tracker {
     /// 先整体校验 owner 与范围，再改状态——不会出现"改到一半发现有人不是这个 owner"。
     /// 回收后页是 `Free(dirty)`，下次分配会清零。
     pub fn free_pages(&mut self, range: PageRange) -> Result<(), PageError> {
+        self.check_range(range)?;
+        let end = range.end();
+        // 仍映射的页不能回收：否则 TVM 页表里会留下指向空闲页的悬空项。
+        for index in range.start..end {
+            if self.ledger[index].is_mapped() {
+                return Err(PageError::StillMapped);
+            }
+        }
+        for index in range.start..end {
+            self.ledger[index].release()?;
+            self.bitmap.mark_free(index);
+        }
+        // 把提示拉回最低的刚释放页：下一次分配优先复用，而不是一路向上吃新页。
+        self.hint = self.hint.min(range.start);
+        Ok(())
+    }
+
+    /// 记下"已映射进 TVM 页表"（TVM 创建时装页表时调）。
+    pub fn mark_mapped(&mut self, range: PageRange) -> Result<(), PageError> {
+        self.check_range(range)?;
+        for index in range.start..range.end() {
+            self.ledger[index].mark_mapped()?;
+        }
+        Ok(())
+    }
+
+    /// 撤销一段页的映射。**幂等**：本来就没映射的页不算错（销毁路径可能只解了一部分）。
+    pub fn unmap_pages(&mut self, range: PageRange) -> Result<(), PageError> {
+        self.check_range(range)?;
+        for index in range.start..range.end() {
+            if self.ledger[index].is_mapped() {
+                self.ledger[index].unmap()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// **销毁路径**：把某个 owner 名下的页全部回收，返回回收的页数。
+    ///
+    /// 与 [`Self::free_pages`] 的区别（有意为之）：
+    ///
+    /// | | 正常回收 | 销毁路径 |
+    /// | --- | --- | --- |
+    /// | 仍映射的页 | 拒绝（`StillMapped`） | 先强制 `unmap` 再回收 |
+    /// | 范围 | 调用方给出 | 按 owner 扫全池 |
+    /// | 顺序 | 调用方保证 | **先数据页、后页表页**（两趟遍历） |
+    ///
+    /// 顺序的理由：页表页不能比它指着的页先消失。代价是两趟全池扫描（2 × 1,024,000），
+    /// 每次 TVM 销毁一次；等 TVM 注册表带上"owner → 页"的索引再优化。
+    pub fn free_all_of(&mut self, owner: TvmId) -> usize {
+        let mut freed = 0usize;
+        let mut lowest = usize::MAX;
+
+        for kind in [Kind::Data, Kind::Structure] {
+            for index in 0..self.pages() {
+                if self.ledger[index].owner() != Some(owner) {
+                    continue;
+                }
+                if self.ledger[index].is_structure() != (kind == Kind::Structure) {
+                    continue;
+                }
+                if self.ledger[index].is_mapped() {
+                    // 页表随 TVM 一起没了，所以这里允许强制解映射。
+                    let _ = self.ledger[index].unmap();
+                }
+                if self.ledger[index].release().is_ok() {
+                    self.bitmap.mark_free(index);
+                    freed += 1;
+                    lowest = lowest.min(index);
+                }
+            }
+        }
+        if freed > 0 {
+            self.hint = self.hint.min(lowest);
+        }
+        freed
+    }
+
+    /// 一段范围的合法性 + 归属校验（正常回收/映射/解映射共用）。
+    fn check_range(&self, range: PageRange) -> Result<(), PageError> {
         let end = range
             .start
             .checked_add(range.pages)
@@ -135,12 +216,6 @@ impl Tracker {
                 Some(_) => {}
             }
         }
-        for index in range.start..end {
-            self.ledger[index].release()?;
-            self.bitmap.mark_free(index);
-        }
-        // 把提示拉回最低的刚释放页：下一次分配优先复用，而不是一路向上吃新页。
-        self.hint = self.hint.min(range.start);
         Ok(())
     }
 
@@ -203,6 +278,21 @@ pub fn alloc_pages(owner: TvmId, count: usize, kind: Kind) -> Result<PageRange, 
 /// 回收页的全局入口。
 pub fn free_pages(range: PageRange) -> Result<(), PageError> {
     with(|tracker| tracker.free_pages(range)).unwrap_or(Err(PageError::NotReady))
+}
+
+/// 记下"已映射进 TVM 页表"的全局入口。
+pub fn mark_mapped(range: PageRange) -> Result<(), PageError> {
+    with(|tracker| tracker.mark_mapped(range)).unwrap_or(Err(PageError::NotReady))
+}
+
+/// 撤销映射的全局入口（幂等）。
+pub fn unmap_pages(range: PageRange) -> Result<(), PageError> {
+    with(|tracker| tracker.unmap_pages(range)).unwrap_or(Err(PageError::NotReady))
+}
+
+/// 销毁路径的全局入口：回收某个 owner 名下的全部页，返回页数。
+pub fn free_all_of(owner: TvmId) -> usize {
+    with(|tracker| tracker.free_all_of(owner)).unwrap_or(0)
 }
 
 /// 某个 owner 名下的页数（账本未初始化时为 0）。
@@ -521,6 +611,75 @@ pub fn smoke_test() {
     verdict(
         allocated() == 0 && with(|t| t.bitmap.is_all_free()).unwrap_or(false),
         "全部回收后已分配计数归零、位图全空",
+        &mut pass,
+        &mut fail,
+    );
+
+    // ---- M4：映射守卫与销毁路径 ----
+    crate::println!("--- MEM-SMOKE: 回收守卫与销毁路径 ---");
+    let three = TvmId::new(3).unwrap();
+    let four = TvmId::new(4).unwrap();
+
+    let keep = alloc_pages(four, 1, Kind::Data);
+    let (data, tables) = match (
+        alloc_pages(three, 2, Kind::Data),
+        alloc_pages(three, 3, Kind::Structure),
+    ) {
+        (Ok(data), Ok(tables)) => (data, tables),
+        _ => halt(),
+    };
+    verdict(
+        mark_mapped(data).is_ok() && mark_mapped(tables).is_ok(),
+        "标记两段页已映射（数据页 + 页表页）",
+        &mut pass,
+        &mut fail,
+    );
+    verdict(
+        free_pages(data) == Err(PageError::StillMapped) && allocated_by(three) == 5,
+        "已映射的页不能直接回收（StillMapped）且账本不变",
+        &mut pass,
+        &mut fail,
+    );
+    verdict(
+        unmap_pages(data).is_ok() && free_pages(data).is_ok() && allocated_by(three) == 3,
+        "先 unmap 再回收成功",
+        &mut pass,
+        &mut fail,
+    );
+    verdict(
+        unmap_pages(PageRange {
+            start: tables.start,
+            pages: 1,
+            owner: four,
+        }) == Err(PageError::OwnerMismatch),
+        "owner 不符时解映射被拒",
+        &mut pass,
+        &mut fail,
+    );
+    verdict(
+        free_all_of(three) == 3 && allocated_by(three) == 0,
+        "销毁路径回收剩余 3 页（含仍映射的页表页）",
+        &mut pass,
+        &mut fail,
+    );
+    verdict(
+        free_all_of(three) == 0,
+        "销毁路径幂等（再调回收 0 页）",
+        &mut pass,
+        &mut fail,
+    );
+    verdict(
+        allocated_by(four) == 1,
+        "销毁某个 owner 不影响别人的页",
+        &mut pass,
+        &mut fail,
+    );
+    if let Ok(range) = keep {
+        let _ = free_pages(range);
+    }
+    verdict(
+        allocated() == 0,
+        "M4 结束后已分配计数归零",
         &mut pass,
         &mut fail,
     );
