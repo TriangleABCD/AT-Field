@@ -24,6 +24,7 @@ mod page_info;
 mod pmp;
 mod pool;
 mod trap;
+mod tvm_pmp;
 mod uart;
 
 use core::arch::global_asm;
@@ -119,6 +120,9 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
 
     crate::println!("--- PMP: 装入后的配置 ---");
     pmp::report();
+
+    // M5：TVM 的条目预算。只算不写——真正写 11..15 是 COVG 创建 TVM 时的事。
+    tvm_pmp::report();
 
     if PMP_SELF_TEST {
         // 向代码区（`L=1 RX`）写一字节：期望 store/AMO access fault。

@@ -71,7 +71,7 @@ pub const MSECCFG_RLB: usize = 1 << 2;
 /// 真值表见 `50-refs/riscv-isa-manual/repo/src/priv/smepmp.adoc` 的
 /// `norm:mml_truth_table`。注意**位序是 `L`=bit7、`R`=bit0、`W`=bit1、`X`=bit2**，
 /// 所以"直觉上的 `L,R,W,X` 四位串"不等于字节值，这里直接写成字节。
-mod smepmp {
+pub(crate) mod smepmp {
     /// `0 0 1 1`：**共享数据**，M 与 S/U 都可读写。UART 这类两边都要写的 MMIO 用它。
     /// （注意 `1 1 1 1` 也是"共享"，但对双方**只读**，写不了 THR。）
     pub const SHARED_RW: usize = 0b0000_0110;
@@ -83,6 +83,9 @@ mod smepmp {
     pub const M_ONLY_RW: usize = 0b1000_0011;
     /// `0 1 1 1`：S/U 独占读写执行（M 拒绝）。
     pub const SU_ONLY_RWX: usize = 0b0000_0111;
+    /// `0 0 0 0`：条目关闭（`A=OFF`）。M 态因为"无匹配条目 + MMWP=0"仍可访问，
+    /// S/U 一律拒绝——页池对宿主默认拒绝就靠它。
+    pub const OFF: usize = 0x00;
 }
 
 /// `pmpcfg.A` 的 TOR 编码（bit4:3 = 01）。

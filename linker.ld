@@ -33,7 +33,10 @@ SECTIONS
      * 且**只能在本文档里定义一次**：pmp.rs 从 `.conf_limits` 读，不自己写一份。
      * 改容量只改这里，然后两侧重新构建（QEMU 内存大小必须跟着改）。 */
     PROVIDE(_conf_start = 0x180000000);                   /* = 镜像起点 */
-    PROVIDE(_code_region_end = _conf_start + 0x8000);     /* 32 KiB：代码区（RX） */
+    /* 代码区（RX）40 KiB。原来是 32 KiB，加满调试 feature（`mem-smoke` 的 25 项自检 +
+     * `tvm_pmp` 的预算打印）之后 `.eh_frame` 越过了 32 KiB 上限，链接直接失败。
+     * 每-hart 区固定在 +0x10000，中间那 24 KiB 本来就没用，正好给代码区吃。 */
+    PROVIDE(_code_region_end = _conf_start + 0xa000);     /* 40 KiB：代码区（RX） */
     PROVIDE(_tsm_data_end = _conf_start + 0x4000000);     /* 64 MiB：数据/栈/堆（RW） */
     PROVIDE(_conf_end = 0x280000000);                     /* RAM 顶（-m 8G） */
 
