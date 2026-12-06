@@ -44,6 +44,22 @@ unsafe extern "C" {
 const EID_COVH: usize = 0x434f_5648;
 const EID_COVG: usize = 0x434f_5647;
 
+/// 固件给的 trap 转发入口（入口 `a3`）。0 = 还没拿到。
+static FOREIGN_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// 记录固件给的转发入口。每个 hart 进来都会调一次，值必须一致。
+pub fn set_foreign_hook(hook: usize) {
+    let previous = FOREIGN_HOOK.swap(hook, core::sync::atomic::Ordering::AcqRel);
+    if previous != 0 && previous != hook {
+        crate::println!(
+            "\x1b[31m!! TRAP: 固件给的转发入口不一致（{:#x} vs {:#x}）\x1b[0m",
+            previous,
+            hook
+        );
+        halt();
+    }
+}
+
 /// `SBI_ERR_NOT_SUPPORTED`（`-2`）。
 const SBI_ERR_NOT_SUPPORTED: usize = usize::MAX - 1;
 
@@ -79,6 +95,8 @@ enum Semantics {
     CovgCall,
     /// 普通 SBI 调用：v0 返回 `NOT_SUPPORTED`（转发是下一步）。
     SbiCall,
+    /// 交给固件处理（目前是中断；SBI 与模拟类随后跟上）。
+    Foreign,
     /// 还没接转发：停机。
     Unforwarded,
 }
@@ -123,6 +141,7 @@ impl Semantics {
             Semantics::CovhCall => "COVH（宿主 → TSM）",
             Semantics::CovgCall => "COVG（TVM → TSM）",
             Semantics::SbiCall => "SBI 调用（未接转发）",
+            Semantics::Foreign => "转发给固件",
             Semantics::Unforwarded => "未接转发",
         }
     }
@@ -134,7 +153,8 @@ fn classify(source: Source, interrupt: bool, code: usize, mtval: usize, eid: usi
         return Semantics::TsmFault;
     }
     if interrupt {
-        return Semantics::Unforwarded;
+        // 中断一律交固件：timer/IPI/external 的簿记都在它那儿。
+        return Semantics::Foreign;
     }
     match code {
         // ecall from S：EID 决定去 COVH 还是 SBI
@@ -222,7 +242,9 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
                 );
                 0
             } else {
-                crate::println!("\x1b[31m!! TRAP: 注入 VS 还没实现（要 vscause/vsepc），停机\x1b[0m");
+                crate::println!(
+                    "\x1b[31m!! TRAP: 注入 VS 还没实现（要 vscause/vsepc），停机\x1b[0m"
+                );
                 1
             }
         }
@@ -245,6 +267,7 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
             frame.mepc += 4;
             0
         }
+        Semantics::Foreign => forward(frame),
         Semantics::Unforwarded => {
             dump(frame, source);
             crate::println!("\x1b[31m!! TRAP: 这类 trap 还没有转发路径，停机\x1b[0m");
@@ -262,6 +285,42 @@ extern "C" fn atfield_trap_nested(frame: &TrapFrame) -> ! {
     );
     dump(frame, source(frame.mstatus));
     halt()
+}
+
+/// 把 trap 交给固件（调用式转发）：固件构造自己那份现场、走同一条 dispatch，
+/// 然后把可能改过的 `epc`/`mstatus` 与全部 GPR 写回来。
+fn forward(frame: &mut TrapFrame) -> usize {
+    type Foreign =
+        unsafe extern "C" fn(usize, usize, usize, usize, *mut usize, *mut usize, *mut usize);
+
+    let hook = FOREIGN_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if hook == 0 {
+        crate::println!(
+            "\x1b[31m!! TRAP: 固件没有提供转发入口（a3 = 0），停机\x1b[0m"
+        );
+        return 1;
+    }
+
+    let foreign: Foreign = unsafe { core::mem::transmute(hook) };
+    let mut epc = frame.mepc;
+    let mut status = frame.mstatus;
+    // SAFETY: `hook` 来自固件在入口 `a3` 给的地址，签名与
+    // `runtime::trap::rustsbi_foreign_trap` 一致；它只读写 `frame.regs` 与两个 out 参数。
+    unsafe {
+        foreign(
+            frame.mcause,
+            frame.mepc,
+            frame.mtval,
+            frame.mstatus,
+            frame.regs.as_mut_ptr(),
+            &mut epc,
+            &mut status,
+        );
+    }
+    frame.mepc = epc;
+    frame.mstatus = status;
+    crate::println!("TRAP: 已交固件处理（epc 回到 {:#x}）", frame.mepc);
+    0
 }
 
 /// 把一次 fault 注入回 S：写 `scause/stval/sepc`，`mret` 落到 `stvec`。
@@ -293,8 +352,7 @@ fn inject_into_supervisor(
         let sie = (sstatus >> 1) & 1;
         sstatus &= !(1 << 1); // SIE = 0
         sstatus = (sstatus & !(1 << 5)) | (sie << 5); // SPIE = 旧 SIE
-        sstatus = (sstatus & !(1 << 8))
-            | if source == Source::User { 0 } else { 1 << 8 }; // SPP
+        sstatus = (sstatus & !(1 << 8)) | if source == Source::User { 0 } else { 1 << 8 }; // SPP
         asm!("csrw sstatus, {}", in(reg) sstatus, options(nostack));
     }
     true
