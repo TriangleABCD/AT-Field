@@ -101,9 +101,7 @@ fn starts_with(value: &[u8], prefix: &[u8]) -> bool {
 }
 
 fn contains(value: &[u8], needle: &[u8]) -> bool {
-    value
-        .windows(needle.len())
-        .any(|window| window == needle)
+    value.windows(needle.len()).any(|window| window == needle)
 }
 
 fn align4(value: usize) -> usize {
@@ -245,19 +243,19 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                     Node::Root
                 } else {
                     match parent {
-                    Node::Root if starts_with(name, b"memory@") => Node::Memory,
-                    Node::Root if name == b"cpus" => Node::Cpus,
-                    Node::Root if name == b"reserved-memory" => Node::ReservedMemory,
-                    Node::Root if name == b"chosen" => Node::Chosen,
-                    Node::Cpus if starts_with(name, b"cpu@") => {
-                        info.harts += 1;
-                        Node::Cpu
-                    }
-                    Node::ReservedMemory => {
-                        child_start = info.reserved_count;
-                        child_no_map = false;
-                        Node::ReservedChild
-                    }
+                        Node::Root if starts_with(name, b"memory@") => Node::Memory,
+                        Node::Root if name == b"cpus" => Node::Cpus,
+                        Node::Root if name == b"reserved-memory" => Node::ReservedMemory,
+                        Node::Root if name == b"chosen" => Node::Chosen,
+                        Node::Cpus if starts_with(name, b"cpu@") => {
+                            info.harts += 1;
+                            Node::Cpu
+                        }
+                        Node::ReservedMemory => {
+                            child_start = info.reserved_count;
+                            child_no_map = false;
+                            Node::ReservedChild
+                        }
                         _ => Node::Other,
                     }
                 };
@@ -280,9 +278,7 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                 let len = be32(base, off) as usize;
                 let name_off = be32(base, off + 4) as usize;
                 let value_off = off + 8;
-                let next = value_off
-                    .checked_add(align4(len))
-                    .ok_or("属性长度溢出")?;
+                let next = value_off.checked_add(align4(len)).ok_or("属性长度溢出")?;
                 if next > struct_end || off_strings + name_off >= strings_end {
                     return Err("属性越界");
                 }
@@ -292,18 +288,32 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                 {
                     name_cursor += 1;
                 }
-                let name = bytes(base, off_strings + name_off, name_cursor - off_strings - name_off);
+                let name = bytes(
+                    base,
+                    off_strings + name_off,
+                    name_cursor - off_strings - name_off,
+                );
 
                 match kinds[depth] {
                     Node::Root => match name {
-                        b"compatible" => info.virtio = contains(bytes(base, value_off, len), b"riscv-virtio"),
+                        b"compatible" => {
+                            info.virtio = contains(bytes(base, value_off, len), b"riscv-virtio")
+                        }
                         b"model" => info.model_len = len,
                         b"#address-cells" => root_ac = be32(base, value_off) as usize,
                         b"#size-cells" => root_sc = be32(base, value_off) as usize,
                         _ => {}
                     },
                     Node::Memory if name == b"reg" => {
-                        decode_reg(base, value_off, len, root_ac, root_sc, &mut info.memory, &mut info.memory_count)?;
+                        decode_reg(
+                            base,
+                            value_off,
+                            len,
+                            root_ac,
+                            root_sc,
+                            &mut info.memory,
+                            &mut info.memory_count,
+                        )?;
                     }
                     Node::ReservedMemory => match name {
                         b"#address-cells" => res_ac = be32(base, value_off) as usize,
@@ -312,7 +322,15 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                     },
                     Node::ReservedChild => match name {
                         b"reg" => {
-                            decode_reg(base, value_off, len, res_ac, res_sc, &mut info.reserved, &mut info.reserved_count)?;
+                            decode_reg(
+                                base,
+                                value_off,
+                                len,
+                                res_ac,
+                                res_sc,
+                                &mut info.reserved,
+                                &mut info.reserved_count,
+                            )?;
                             for index in child_start..info.reserved_count {
                                 info.no_map[index] = child_no_map;
                             }
@@ -377,7 +395,11 @@ pub fn report(fdt: usize) {
     let info = match parse(fdt) {
         Ok(info) => info,
         Err(reason) => {
-            crate::println!("\x1b[31m!! FDT: 解析失败：{}（地址 {:#x}）\x1b[0m", reason, fdt);
+            crate::println!(
+                "\x1b[31m!! FDT: 解析失败：{}（地址 {:#x}）\x1b[0m",
+                reason,
+                fdt
+            );
             halt();
         }
     };
@@ -416,7 +438,11 @@ pub fn report(fdt: usize) {
         crate::println!(
             "FDT: /reserved-memory 段 {}{}：[{:#x}, {:#x})",
             index,
-            if info.no_map[index] { "（no-map）" } else { "" },
+            if info.no_map[index] {
+                "（no-map）"
+            } else {
+                ""
+            },
             range.start,
             range.end
         );
@@ -500,7 +526,10 @@ pub fn report(fdt: usize) {
     if failures == 0 {
         crate::println!("INIT: FDT 解析与能力校验 PASS（5 项）");
     } else {
-        crate::println!("\x1b[31m!! INIT: FDT/能力校验失败（{} 项）\x1b[0m", failures);
+        crate::println!(
+            "\x1b[31m!! INIT: FDT/能力校验失败（{} 项）\x1b[0m",
+            failures
+        );
         halt();
     }
 }
