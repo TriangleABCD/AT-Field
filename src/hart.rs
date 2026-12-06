@@ -54,11 +54,39 @@ pub struct Hart {
     role: Role,
     stack_low: usize,
     stack_high: usize,
-    /// trap 现场：32 个 GPR + `mepc/mstatus/mcause/mtval/mtval2`。
-    /// 第 7 步（trap 接管）才会真正使用，先占位。
-    #[allow(dead_code)]
-    dump: [usize; 37],
+    /// trap 现场。`mscratch` 指向它（每 hart 一份，`trap.S` 直接按偏移写）。
+    trap: TrapFrame,
 }
+
+/// 一条 trap 的完整现场。**布局与 `trap.S` 的硬编码偏移绑定**（见下面的断言）。
+///
+/// 为什么放在每-hart 状态区而不是栈上：trap 入口进来时 `sp` 是出事上下文的栈，
+/// 不能用来存现场；而换栈需要先知道"我们自己的地址"，这又必须不破坏任何 GPR。
+/// `mscratch` 就是解决这个先有鸡还是先有蛋的唯一手段（固件已把它让给 TSM）。
+#[repr(C)]
+pub struct TrapFrame {
+    /// `x0..x31`。`x0` 槽位保留不用，这样下标就等于寄存器号。
+    pub regs: [usize; 32],
+    /// 出事的那条指令。
+    pub mepc: usize,
+    /// 原始 `mcause`（含最高位的"是否中断"）。
+    pub mcause: usize,
+    /// 附属信息：出错地址 / 非法指令字 / 陷入原因。
+    pub mtval: usize,
+    /// 出事时的 `mstatus`（来源就从这里的 `MPP`/`MPV` 读）。
+    pub mstatus: usize,
+    /// 重入深度：0 = 正常；非 0 说明在 handler 里又 trap 了（直接停机）。
+    pub depth: usize,
+}
+
+// `trap.S` 里的偏移是常量，改结构必须两边一起改——在这里绑架。
+const _: () = {
+    assert!(core::mem::offset_of!(TrapFrame, mepc) == 256);
+    assert!(core::mem::offset_of!(TrapFrame, mcause) == 264);
+    assert!(core::mem::offset_of!(TrapFrame, mtval) == 272);
+    assert!(core::mem::offset_of!(TrapFrame, mstatus) == 280);
+    assert!(core::mem::offset_of!(TrapFrame, depth) == 288);
+};
 
 /// 第 `hart_id` 格的基址（栈底）。
 pub fn slot_base(hart_id: usize) -> usize {
@@ -112,7 +140,16 @@ pub fn init(hart_id: usize, role: Role) {
         (*hart).role = role;
         (*hart).stack_low = low;
         (*hart).stack_high = low + STACK_PER_HART;
+        // 状态区是 NOLOAD，上电内容不确定；现场区必须从"干净"开始。
+        core::ptr::write_bytes(core::ptr::addr_of_mut!((*hart).trap), 0, 1);
     }
+}
+
+/// 第 `hart_id` 个 hart 的 trap frame 地址（`trap.S` 把它写进 `mscratch`）。
+pub fn trap_frame(hart_id: usize) -> *mut TrapFrame {
+    // SAFETY: `at()` 给出本 hart 自己那一格；调用方是同一个 hart（启动期或
+    // trap 入口），不会与别人并发写这一格。
+    unsafe { core::ptr::addr_of_mut!((*at(hart_id)).trap) }
 }
 
 /// 本 hart 的身份（从 `tp` 读）。trap 分派（后续步骤）会用它区分来源。
