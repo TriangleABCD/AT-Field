@@ -93,12 +93,11 @@ enum Semantics {
     CovhCall,
     /// TVM → TSM 的 COVG 调用。
     CovgCall,
-    /// 普通 SBI 调用：v0 返回 `NOT_SUPPORTED`（转发是下一步）。
+    /// 普通 SBI 调用：转发给固件（SBI 服务都在它那儿）。
     SbiCall,
-    /// 交给固件处理（目前是中断；SBI 与模拟类随后跟上）。
+    /// 交给固件处理：中断、SBI 调用，以及其余低特权级异常
+    /// （固件会模拟非对齐/非法指令，或按 `redirect_trap` 把 fault 注入回 S/VS）。
     Foreign,
-    /// 还没接转发：停机。
-    Unforwarded,
 }
 
 fn source(mstatus: usize) -> Source {
@@ -140,9 +139,8 @@ impl Semantics {
             Semantics::ConfidentialAccess => "机密区访问被拒",
             Semantics::CovhCall => "COVH（宿主 → TSM）",
             Semantics::CovgCall => "COVG（TVM → TSM）",
-            Semantics::SbiCall => "SBI 调用（未接转发）",
+            Semantics::SbiCall => "SBI 调用（转发给固件）",
             Semantics::Foreign => "转发给固件",
-            Semantics::Unforwarded => "未接转发",
         }
     }
 }
@@ -167,7 +165,9 @@ fn classify(source: Source, interrupt: bool, code: usize, mtval: usize, eid: usi
         10 => Semantics::CovgCall,
         // load/store access fault 且落在机密区：PMP 干了它该干的事
         5 | 7 if in_confidential(mtval) => Semantics::ConfidentialAccess,
-        _ => Semantics::Unforwarded,
+        // 其余低特权级异常一律交固件：它要么模拟，要么按自己的 redirect 规则注入回去。
+        // 不认识的 trap 由固件决定 = 与接管前行为一致，不让宿主比之前更差。
+        _ => Semantics::Foreign,
     }
 }
 
@@ -259,20 +259,10 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
             0
         }
         Semantics::SbiCall => {
-            crate::println!(
-                "TRAP: SBI 调用 EID {:#x} 暂不转发 → 返回 NOT_SUPPORTED（转发是下一步）",
-                eid
-            );
-            frame.regs[10] = SBI_ERR_NOT_SUPPORTED;
-            frame.mepc += 4;
-            0
+            crate::println!("TRAP: SBI 调用 EID {:#x} → 转发给固件", eid);
+            forward(frame)
         }
         Semantics::Foreign => forward(frame),
-        Semantics::Unforwarded => {
-            dump(frame, source);
-            crate::println!("\x1b[31m!! TRAP: 这类 trap 还没有转发路径，停机\x1b[0m");
-            1
-        }
     }
 }
 
