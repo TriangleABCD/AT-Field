@@ -399,6 +399,7 @@ fn csr_misa() -> usize {
 
 const MISA_A: usize = 1 << 0; // 原子指令（spin 的自旋锁靠它）
 const MISA_C: usize = 1 << 2; // 压缩指令（我们的镜像按 rv64gc 编）
+const MISA_H: usize = 1 << 7; // 虚拟化（TVM 是 VS-mode，trap 分类靠 MPV）
 const MISA_M: usize = 1 << 12; // 乘除法（多处用到）
 
 /// 解析 + 校验 + 打印。任何一条对不上就停机。
@@ -469,15 +470,17 @@ pub fn report(fdt: usize) {
     let has_m = misa & MISA_M != 0;
     let has_a = misa & MISA_A != 0;
     let has_c = misa & MISA_C != 0;
+    let has_h = misa & MISA_H != 0;
     let mhartid: usize;
     // SAFETY: `mhartid` 是 M 模式只读 CSR。
     unsafe { asm!("csrr {}, 0xf14", out(reg) mhartid, options(nomem, nostack)) };
     crate::println!(
-        "CAP: misa = {:#x}（M {} / A {} / C {}），mhartid {}",
+        "CAP: misa = {:#x}（M {} / A {} / C {} / H {}），mhartid {}",
         misa,
         if has_m { "✓" } else { "✗" },
         if has_a { "✓" } else { "✗" },
         if has_c { "✓" } else { "✗" },
+        if has_h { "✓" } else { "✗" },
         mhartid
     );
 
@@ -505,6 +508,12 @@ pub fn report(fdt: usize) {
     }
     if !has_m || !has_a || !has_c {
         crate::println!("\x1b[31m!! CAP: 缺少必需的扩展（M/A/C）\x1b[0m");
+        failures += 1;
+    }
+    // H 从"可选的观察项"变成硬依赖：TVM 是 VS-mode，来源分类靠 `mstatus.MPV`，
+    // 没有 H 就既没有 VS，也谈不上 `ecall from VS` 这条 COVG 路径。
+    if !has_h {
+        crate::println!("\x1b[31m!! CAP: 缺少 H 扩展（TVM 在 VS-mode，必须有）\x1b[0m");
         failures += 1;
     }
 

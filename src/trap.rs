@@ -227,6 +227,56 @@ pub fn take_over() {
         frame,
         core::mem::size_of::<TrapFrame>()
     );
+
+    // COVE 的 COVG 是"TVM → TSM"，所以 `ecall from VS` 必须进入 M 而不是 HS。
+    // 控制这件事的是 `medeleg`（M↔HS），不是 `hedeleg`（HS↔VS）——见 `assert_trap_routing`。
+    //
+    // 11-05 决策写的是"每次切入机密 hart 时重新断言"：`medeleg` 只有我们能写，
+    // 但 hypervisor 能写 `hedeleg`/`hideleg`。现在还没有上下文切换，接管时断言一次即为全部。
+    assert_trap_routing(hart_id);
+}
+
+/// 断言 trap 路由：**`ecall from VS`（cause 10）必须到 M**，`ecall from S`（cause 9，
+/// SBI）也必须在 M。
+///
+/// 这里踩过一个坑，值得写下来：`medeleg` 管的是 **M ↔ HS** 的委派，`hedeleg` 管的是
+/// **HS ↔ VS**——规格（`hypervisor.adoc` §"Hypervisor Trap Delegation"）的原话是
+/// "`medeleg`/`mideleg` 把 trap 委派给 HS，`hedeleg`/`hideleg` 允许这些 trap 再往下
+/// 委派给 VS-mode guest"。所以"让 COVG 到 TSM"要清的是 **`medeleg[10]`**；只清
+/// `hedeleg[10]` 挡不住——陷阱会照样进 HS（实测：落在 hypervisor 的 `stvec` 上）。
+///
+/// 固件当前的 `medeleg` 是"除 9/2/4/5/6/7 之外全委派"，所以 10 位是开的，必须清。
+/// `hedeleg[10]` 也顺手清掉：一旦有人把 `medeleg[10]` 又打开，至少让它落到 HS 而不是
+/// 悄悄交给 guest 自己处理。
+fn assert_trap_routing(hart_id: usize) {
+    let medeleg: usize;
+    let hedeleg: usize;
+    unsafe {
+        asm!("csrr {}, medeleg", out(reg) medeleg, options(nomem, nostack));
+        asm!("csrr {}, hedeleg", out(reg) hedeleg, options(nomem, nostack));
+    }
+    let next = medeleg & !((1 << 9) | (1 << 10));
+    unsafe {
+        asm!("csrw medeleg, {}", in(reg) next, options(nostack));
+        asm!("csrw hedeleg, {}", in(reg) hedeleg & !(1 << 10), options(nostack));
+    }
+    let after: usize;
+    unsafe {
+        asm!("csrr {}, medeleg", out(reg) after, options(nomem, nostack));
+    }
+    crate::println!(
+        "TRAP: hart {} 断言 medeleg：{:#x} → {:#x}（9=SBI、10=ecall from VS 都归 M）；hedeleg {:#x}",
+        hart_id,
+        medeleg,
+        after,
+        hedeleg
+    );
+    if after & ((1 << 9) | (1 << 10)) != 0 {
+        crate::println!(
+            "\x1b[31m!! TRAP: medeleg 里的 9/10 位清不掉，SBI 与 COVG 会被 HS 截获\x1b[0m"
+        );
+        halt();
+    }
 }
 
 /// 入口汇编调它：分类、打印、必要时处理。返回 0 = 恢复后 `mret`，1 = 停机。
