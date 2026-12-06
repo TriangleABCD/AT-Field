@@ -65,6 +65,8 @@ pub struct Info {
     pub reserved_count: usize,
     pub has_chosen: bool,
     pub has_stdout: bool,
+    /// `/chosen/atfield,confidential-region`（固件告诉"这块归 TSM"）。
+    pub conf_region: Option<Range>,
 }
 
 /// 当前节点在设备树里的角色（只区分我们关心的几种）。
@@ -210,6 +212,7 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
         reserved_count: 0,
         has_chosen: false,
         has_stdout: false,
+        conf_region: None,
     };
 
     // 根与 /reserved-memory 的 cells 数，默认按 2/2（QEMU virt 就是 2/2）。
@@ -350,6 +353,14 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                         info.has_chosen = true;
                         if name == b"stdout-path" {
                             info.has_stdout = true;
+                        }
+                        if name == b"atfield,confidential-region" {
+                            let mut ranges = [EMPTY_RANGE; 1];
+                            let mut count = 0;
+                            decode_reg(base, value_off, len, 2, 2, &mut ranges, &mut count)?;
+                            if count == 1 {
+                                info.conf_region = Some(ranges[0]);
+                            }
                         }
                     }
                     _ => {}
@@ -513,6 +524,31 @@ pub fn report(fdt: usize) {
             conf_start,
             conf_end
         );
+    }
+
+    // 固件在 /chosen 里给出的"这块归 TSM"：必须与 linker.ld 一致。
+    match info.conf_region {
+        Some(range) => {
+            if range.start != conf_start || range.end != conf_end {
+                crate::println!(
+                    "\x1b[31m!! FDT: /chosen/atfield,confidential-region [{:#x}, {:#x}) 与 linker.ld [{:#x}, {:#x}) 不一致\x1b[0m",
+                    range.start,
+                    range.end,
+                    conf_start,
+                    conf_end
+                );
+                failures += 1;
+            } else {
+                crate::println!(
+                    "FDT: /chosen/atfield,confidential-region 与 linker.ld 一致（[{:#x}, {:#x})）",
+                    range.start,
+                    range.end
+                );
+            }
+        }
+        None => crate::println!(
+            "FDT: 注意：/chosen 里没有 atfield,confidential-region（固件版本较旧？）"
+        ),
     }
 
     // 警告（不停机）：机密区没有被 /reserved-memory 标走，宿主会以为那 4 GiB 可用。
