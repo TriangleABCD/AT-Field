@@ -46,10 +46,11 @@ global_asm!(include_str!("trap.S"));
 /// `(hart_id, fdt)`。
 /// 出错时直接停机，不把错误还给固件——固件没有对应 ABI 来处理我们的失败。
 #[unsafe(no_mangle)]
-pub extern "C" fn _primary_main(hart_id: usize, fdt: usize) {
+pub extern "C" fn _primary_main(hart_id: usize, fdt: usize, hooks: usize) {
     // **必须最先**：下面的 console 后端、锁、UART 基地址全在 `.bss` 里。
     clear_bss_once();
     console_init_once();
+    trap::set_foreign_hook(hooks);
     if primary_main(hart_id, fdt).is_err() {
         halt();
     }
@@ -64,8 +65,9 @@ pub extern "C" fn _primary_main(hart_id: usize, fdt: usize) {
 /// 这里**不**清 `.bss`：固件的顺序契约保证 secondary 进来时 primary 已完成，
 /// 清空只会破坏正在使用的锁与它们。
 #[unsafe(no_mangle)]
-pub extern "C" fn _secondary_main(hart_id: usize, fdt: usize) {
+pub extern "C" fn _secondary_main(hart_id: usize, fdt: usize, hooks: usize) {
     console_init_once();
+    trap::set_foreign_hook(hooks);
     if secondary_main(hart_id, fdt).is_err() {
         halt();
     }

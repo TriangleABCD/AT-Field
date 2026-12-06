@@ -62,15 +62,18 @@ _start:
     .option pop
     mv   sp, tp
 
-    # 4. 按角色分派。Rust 侧签名是 (_hartid, fdt)：角色只在汇编里看，
-    #    FDT 地址搬到 a1。
+    # 4. 按角色分派。Rust 侧签名是 (_hartid, fdt, hooks)：角色只在汇编里看，
+    #    FDT 搬到 a1、固件的 trap 转发入口（a3）搬到 a2。
+    mv   t0, a3
     bnez a1, .Lsecondary_entry
 .Lprimary_entry:
     mv   a1, a2
+    mv   a2, t0
     call _primary_main
     j    .Lepilogue
 .Lsecondary_entry:
     mv   a1, a2
+    mv   a2, t0
     call _secondary_main
 
     # 5. 原样还回调用者环境（含 tp）。
