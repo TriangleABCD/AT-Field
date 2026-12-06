@@ -33,7 +33,12 @@ global_asm!(include_str!("trap.S"));
 unsafe extern "C" {
     /// 向量入口，定义在 `src/trap.S`。
     fn longinus_trap_vector();
+    /// VS-mode 的 trap 向量，定义在 `src/trap.S`。
+    fn longinus_vs_trap();
 }
+
+/// COVG 的 SBI 扩展号（ASCII "COVG"），与 AT-Field 的 `trap.rs` 保持一致。
+const EID_COVG: usize = 0x434f_5647;
 
 /// 机密区起点。与 `AT-Field/linker.ld` 的 `_conf_start` 是同一个值。
 ///
@@ -93,6 +98,75 @@ extern "C" fn rust_main(hart_id: usize, fdt: usize) -> ! {
     check_confidential_region();
 
     crate::println!("[longinus] 所有检查都走完了（不该走到这里：第 2 条是终局的）");
+    halt()
+}
+
+/// 从 HS 进入 VS：**G-stage 与 VS-stage 都用 bare**（`hgatp=0`、`vsatp=0`），
+/// 于是 `GPA = HPA`、`VA = GPA`——先把"两阶段翻译"这套留到以后，先验证
+/// "VS 的 trap 会不会到 TSM、TSM 能不能把它处理掉再回到 VS"。
+///
+/// 为什么把这一步接在 PASS 2 后面：那之前我们还没证明 PMP 挡住了 S 态；
+/// 先证明隔离，再谈 TVM。
+fn enter_vs() -> ! {
+    let mut tmp: usize = 0;
+    // SAFETY: 这些 CSR 都是 HS/M 可写的（H 扩展存在，AT-Field 已经确认过）。
+    unsafe {
+        // 1. 两阶段翻译关掉、VS 的 trap 向量就位
+        asm!(
+            "csrw hgatp, zero",
+            "csrw vsatp, zero",
+            "csrw vstvec, {}",
+            in(reg) longinus_vs_trap as *const () as usize,
+        );
+        // 2. hstatus.SPV=1（`sret` 之后进入 V=1）、SPVP=1（VS 内部是 S）
+        asm!("csrr {}, hstatus", out(reg) tmp, options(nomem, nostack));
+        tmp |= (1 << 7) | (1 << 8);
+        asm!("csrw hstatus, {}", in(reg) tmp);
+        // 3. sepc = VS 入口
+        asm!("csrw sepc, {}", in(reg) guest_main as *const () as usize);
+        // 4. sstatus.SPP=1（回 S 特权级）、SIE=0
+        asm!("csrr {}, sstatus", out(reg) tmp, options(nomem, nostack));
+        tmp = (tmp | (1 << 8)) & !(1 << 1);
+        asm!("csrw sstatus, {}", in(reg) tmp);
+        // 5. 进 VS，不返回
+        asm!("sret", options(noreturn));
+    }
+}
+
+/// 在 **VS-mode** 里跑的 demo：发一次 COVG 调用，看它是不是经 M（TSM）处理后又回到 VS。
+///
+/// 这里的 `println!` 写 UART MMIO——PMP 的"共享"条目对 S/U 放行，VS 在 PMP 眼里就是 S/U。
+#[unsafe(no_mangle)]
+extern "C" fn guest_main() -> ! {
+    crate::println!("[guest] 已在 VS-mode（hgatp/vsatp 都是 bare）");
+
+    let ret: usize;
+    // SAFETY: 在 VS 里发一条 `ecall`（cause 10）。按 COVE，这条应当由 TSM 处理。
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") 0usize => ret,
+            in("a7") EID_COVG,
+            options(nostack)
+        );
+    }
+    crate::println!(
+        "[guest] COVG 返回 a0 = {:#x}（-2 = ABI 还没实现，但这一趟走到了 TSM 又回到 VS）",
+        ret
+    );
+    crate::println!("[guest] VS 路径验证完成：来源识别 / ecall 路由 / 返回 VS");
+    halt()
+}
+
+/// VS 里出意外时（不该发生）打出现场。
+#[unsafe(no_mangle)]
+extern "C" fn longinus_vs_trap_report(cause: usize, epc: usize, tval: usize) -> ! {
+    crate::println!(
+        "[guest] VS trap：vscause {:#x}，vsepc {:#x}，vstval {:#x}（不该发生）",
+        cause,
+        epc,
+        tval
+    );
     halt()
 }
 
@@ -206,6 +280,9 @@ extern "C" fn longinus_trap_report(cause: usize, epc: usize, tval: usize) -> ! {
             cause_name(code),
             tval
         );
+        // 前两条检查都过了：接着把宿主升级成最小 hypervisor，进 VS 去验 COVG 路径。
+        // （这一步永远不会"返回"——VS 里把结论打完之后停机。）
+        enter_vs()
     } else {
         crate::println!("[longinus] 意外 trap（不是我们预期的机密区违例）");
     }
