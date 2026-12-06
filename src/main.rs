@@ -113,10 +113,6 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
     #[cfg(feature = "mem-smoke")]
     pool::smoke_test();
 
-    // 先装临时向量，再动任何 CSR/条目：万一 `mseccfg` 不存在或配置写坏，
-    // 能打印出原因而不是整机卡死。
-    let saved_mtvec = trap::install();
-
     crate::println!("--- PMP: 装入前的配置（固件铺的） ---");
     pmp::report();
 
@@ -128,27 +124,32 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
     // M5：TVM 的条目预算。只算不写——真正写 11..15 是 COVG 创建 TVM 时的事。
     tvm_pmp::report();
 
-    if PMP_SELF_TEST {
-        // 向代码区（`L=1 RX`）写一字节：期望 store/AMO access fault。
-        trap::probe_write_to_code(layout::conf_start());
-    }
-
     // ORAM 单元的冒烟自检。放在装链之后：那时配置页已切为 M-only，
     // 窗口仍在页池里（无匹配条目 + MMWP=0 → M 可访问），正好能验证最终配置。
     #[cfg(feature = "oram-smoke")]
     oram::smoke_test();
 
-    trap::restore(saved_mtvec);
+    // 最后一步：永久接管 mtvec（`L=1` 的代码区常开，trap 入口不需要任何 PMP 开关）。
+    // 之后所有 M 模式 trap 都先经过 `trap::atfield_trap_dispatch`。
+    trap::take_over();
+
+    // 自检必须放在接管**之后**：它要验证的是"我们自己的向量能接住 M 来源的 trap"。
+    // 放在接管之前会先撞上固件的向量（那是另一条路径，验的不是我们）。
+    // 打开时机器会停在这里（fail-stop），所以默认关。
+    if PMP_SELF_TEST {
+        // 向代码区（`L=1 RX`）写一字节：期望 store/AMO access fault。
+        trap::probe_write_to_code(layout::conf_start());
+    }
 
     Ok(())
 }
 
-/// 装完 PMP 后是否跑一次“故意违例”自检。
+/// 接管 `mtvec` 之后是否跑一次"故意违例"自检。
 ///
-/// 开：验证 `L=1` 条目对 **M 模式** 也生效（这才是“TSM 自己也改不回来”的证据），
-/// 代价是**不再返回固件**——所以这一版看不到 `AT Field returned control`。
-/// 先关掉：开着会在自检 trap 处停机，固件就永远走不到 S 态（longinus）。
-/// 需要重新验“写代码区必 fault”时再打开。
+/// 开：验证两件事——`L=1` 条目对 **M 模式** 也生效（"TSM 自己也改不回来"），
+/// 以及我们自己的 trap 向量确实接住了 M 来源的 trap。
+/// 代价是**不再返回固件**（TsmFault 一律停机），所以默认关：
+/// 需要重新验这条链路时再打开，看 `TRAP: 来源 M` 那张现场表。
 const PMP_SELF_TEST: bool = false;
 
 /// 每 hart 初始化：per-hart 状态、per-hart PMP 条目……
@@ -185,6 +186,9 @@ fn secondary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
 
     // 失败时该 hart 停机（fail-stop），不影响别的 hart 已经装好的配置。
     pmp::install_on_hart(hart_id);
+
+    // `mtvec` 与 `mscratch` 都是 per-hart CSR：每个 hart 都得自己接管一次。
+    trap::take_over();
     Ok(())
 }
 

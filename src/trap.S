@@ -2,13 +2,16 @@
 #
 # AT Field — M 模式 trap 向量（mtvec，direct 模式）。
 #
-# 现在只是"观测层"：把三个 CSR 交给 Rust 侧打印然后停机，不保存寄存器、不返回。
-# 真正的 trap 接管（白名单分派 + 把不认识的 trap 反向调用给固件）见决策
-# `2026-11-05-trap-strategy.md`，那时这里会变成完整的存取 + 分派入口。
+# 语义见 src/trap.rs 与 decisions/2026-12-04-trap-takeover-v0.md：
 #
-# 为什么用 .S 而不是 `#[unsafe(naked)]` 函数：向量必须是 mtvec direct 模式要求
-# 的对齐入口，且进来时栈是"出事的那个上下文"的栈；写在汇编里，寄存器约定和
-# 对齐都一目了然，不需要靠属性去约束编译器。
+#   1. `mscratch` 由 `trap::take_over()` 写成"本 hart 的 TrapFrame 地址"。
+#      这是唯一能在**不破坏任何 GPR** 的前提下拿到内存地址的办法：
+#      trap 进来时 sp/tp/gp 全都属于出事上下文，一个都不能先牺牲。
+#   2. 换栈 = `csrrw sp, mscratch, sp`：sp 变 frame，mscratch 暂时存出事时的 sp。
+#   3. t0 的旧值借 mscratch 周转一下（mscratch 里正好空出一个槽）。
+#   4. 现场存进 frame，然后把 frame 地址还给 mscratch —— 这样重入时仍能找到现场。
+#   5. 重入（depth != 0）不停机在汇编里，交给 Rust 打印后停。
+#   6. 恢复顺序：mstatus → mepc → GPR → sp/t0（sp 必须最后换，否则没地方读现场）。
 #
 # 注：本文件由 global_asm!(include_str!(...)) 引入，不经 C 预处理器，注释用 `#`。
 
@@ -16,7 +19,111 @@
 .align 4                       # mtvec.MODE=0（direct）要求 BASE 4 字节对齐
 .global atfield_trap_vector
 atfield_trap_vector:
-    csrr a0, mcause            # 异常/中断号
-    csrr a1, mepc              # 出事的那条指令
-    csrr a2, mtval             # 附属信息（出错地址 / 非法指令字）
-    j    atfield_trap_report   # Rust 侧：打印后停机，不返回
+    csrrw sp, mscratch, sp     # sp = frame; mscratch = 出事时的 sp
+    csrrw t0, mscratch, t0     # t0 = 出事时的 sp; mscratch = t0 的旧值
+    sd    t0, 16(sp)           # regs[2] = 出事时的 sp
+    csrr  t0, mscratch         # t0 取回旧值
+    sd    t0, 40(sp)           # regs[5] = t0
+    csrw  mscratch, sp         # frame 归位（重入也能找到）
+
+    sd ra, 8(sp)
+    sd gp, 24(sp)
+    sd tp, 32(sp)
+    sd t1, 48(sp)
+    sd t2, 56(sp)
+    sd s0, 64(sp)
+    sd s1, 72(sp)
+    sd a0, 80(sp)
+    sd a1, 88(sp)
+    sd a2, 96(sp)
+    sd a3, 104(sp)
+    sd a4, 112(sp)
+    sd a5, 120(sp)
+    sd a6, 128(sp)
+    sd a7, 136(sp)
+    sd s2, 144(sp)
+    sd s3, 152(sp)
+    sd s4, 160(sp)
+    sd s5, 168(sp)
+    sd s6, 176(sp)
+    sd s7, 184(sp)
+    sd s8, 192(sp)
+    sd s9, 200(sp)
+    sd s10, 208(sp)
+    sd s11, 216(sp)
+    sd t3, 224(sp)
+    sd t4, 232(sp)
+    sd t5, 240(sp)
+    sd t6, 248(sp)
+
+    csrr t0, mepc
+    sd   t0, 256(sp)
+    csrr t0, mcause
+    sd   t0, 264(sp)
+    csrr t0, mtval
+    sd   t0, 272(sp)
+    csrr t0, mstatus
+    sd   t0, 280(sp)
+
+    ld   t0, 288(sp)           # depth
+    bnez t0, .Ltrap_nested
+    li   t0, 1
+    sd   t0, 288(sp)
+
+    mv   a0, sp
+    call atfield_trap_dispatch # -> 0 = 恢复并 mret，1 = 停机
+    li   t0, 1
+    beq  a0, t0, .Ltrap_halt
+
+    li   t0, 0
+    sd   t0, 288(sp)           # depth 归零
+
+    # mstatus / mepc 用 handler 可能改过的值（把 fault 注入回 S 就靠这个）
+    ld   t0, 280(sp)
+    csrw mstatus, t0
+    ld   t0, 256(sp)
+    csrw mepc, t0
+
+    ld ra, 8(sp)
+    ld gp, 24(sp)
+    ld tp, 32(sp)
+    ld t1, 48(sp)
+    ld t2, 56(sp)
+    ld s0, 64(sp)
+    ld s1, 72(sp)
+    ld a0, 80(sp)
+    ld a1, 88(sp)
+    ld a2, 96(sp)
+    ld a3, 104(sp)
+    ld a4, 112(sp)
+    ld a5, 120(sp)
+    ld a6, 128(sp)
+    ld a7, 136(sp)
+    ld s2, 144(sp)
+    ld s3, 152(sp)
+    ld s4, 160(sp)
+    ld s5, 168(sp)
+    ld s6, 176(sp)
+    ld s7, 184(sp)
+    ld s8, 192(sp)
+    ld s9, 200(sp)
+    ld s10, 208(sp)
+    ld s11, 216(sp)
+    ld t3, 224(sp)
+    ld t4, 232(sp)
+    ld t5, 240(sp)
+    ld t6, 248(sp)
+
+    # sp 与 t0 最后恢复：先把 frame 地址挪到 t0，再从 frame 里读真正的 sp/t0。
+    mv   t0, sp
+    ld   sp, 16(t0)
+    ld   t0, 40(t0)
+    mret
+
+.Ltrap_nested:
+    mv   a0, sp
+    call atfield_trap_nested   # 打印后停机，不返回
+
+.Ltrap_halt:
+    wfi
+    j    .Ltrap_halt
