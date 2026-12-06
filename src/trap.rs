@@ -44,6 +44,15 @@ unsafe extern "C" {
 const EID_COVH: usize = 0x434f_5648;
 const EID_COVG: usize = 0x434f_5647;
 
+/// 固件原来的 `mtvec`（接管前的值）。转发期间临时切回去。
+///
+/// 为什么需要：固件在处理我们的转发时会**故意**读可能不存在的 CSR 来探测能力
+/// （`fwft.rs` 的 `menvcfg` 一类），它靠自己的 `recovery::find_fixup()` 从这种
+/// M 来源 fault 里恢复。那个恢复路径只有"fault 进入固件自己的 trap entry"时才成立，
+/// 而 entry 的地址就是它接管前的 `mtvec`。所以转发期间把向量临时还给它——
+/// 这也正是它原本的嵌套语义（`runtime_stack = 0` 那条分支）。
+static FIRMWARE_MTVEC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// 固件给的 trap 转发入口（入口 `a3`）。0 = 还没拿到。
 static FOREIGN_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -187,9 +196,29 @@ pub fn take_over() {
     // SAFETY: 写 `mscratch`/`mtvec` 是 M 模式特权操作；`atfield_trap_vector` 是
     // 4 字节对齐的 `.text` 入口（direct 模式的要求），`frame` 指向本 hart 的
     // 状态区（② 段，PMP 里是 M 独占 RW，常开）。
+    let previous: usize;
     unsafe {
+        asm!("csrr {}, mtvec", out(reg) previous, options(nomem, nostack));
         asm!("csrw mscratch, {}", in(reg) frame, options(nostack));
         asm!("csrw mtvec, {}", in(reg) vector, options(nostack));
+    }
+    // 每个 hart 接管前的向量必须一致（都是固件的同一个入口）。
+    match FIRMWARE_MTVEC.compare_exchange(
+        0,
+        previous,
+        core::sync::atomic::Ordering::AcqRel,
+        core::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => {}
+        Err(existing) if existing == previous => {}
+        Err(existing) => {
+            crate::println!(
+                "\x1b[31m!! TRAP: 各 hart 接管前的 mtvec 不一致（{:#x} vs {:#x}）\x1b[0m",
+                existing,
+                previous
+            );
+            halt();
+        }
     }
     crate::println!(
         "TRAP: hart {} 接管 mtvec = {:#x}、mscratch = {:#x}（frame {:#x} 字节）",
@@ -294,9 +323,15 @@ fn forward(frame: &mut TrapFrame) -> usize {
     let foreign: Foreign = unsafe { core::mem::transmute(hook) };
     let mut epc = frame.mepc;
     let mut status = frame.mstatus;
+    let firmware_mtvec = FIRMWARE_MTVEC.load(core::sync::atomic::Ordering::Acquire);
+    let our_vector = atfield_trap_vector as *const () as usize;
     // SAFETY: `hook` 来自固件在入口 `a3` 给的地址，签名与
     // `runtime::trap::rustsbi_foreign_trap` 一致；它只读写 `frame.regs` 与两个 out 参数。
+    // 期间把 `mtvec` 临时交给固件：它自己的可恢复探测要靠这一点（见 `FIRMWARE_MTVEC`）。
     unsafe {
+        if firmware_mtvec != 0 {
+            asm!("csrw mtvec, {}", in(reg) firmware_mtvec, options(nostack));
+        }
         foreign(
             frame.mcause,
             frame.mepc,
@@ -306,6 +341,7 @@ fn forward(frame: &mut TrapFrame) -> usize {
             &mut epc,
             &mut status,
         );
+        asm!("csrw mtvec, {}", in(reg) our_vector, options(nostack));
     }
     frame.mepc = epc;
     frame.mstatus = status;
