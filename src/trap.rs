@@ -325,7 +325,11 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
             }
         }
         Semantics::CovhCall => {
-            crate::println!("TRAP: COVH 调用（FID {}，EID {:#x}）→ TSM", frame.regs[16], eid);
+            crate::println!(
+                "TRAP: COVH 调用（FID {}，EID {:#x}）→ TSM",
+                frame.regs[16],
+                eid
+            );
             crate::covh::handle(frame)
         }
         Semantics::CovgCall => {
