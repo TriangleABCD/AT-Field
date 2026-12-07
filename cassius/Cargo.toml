@@ -1,0 +1,17 @@
+[package]
+name = "cassius"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Cassius — a TVM-side test workload that probes the AT Field TSM from inside a TVM"
+
+# 独立的 workspace 根：与 AT-Field / longinus 各自构建、各自链接脚本。
+[workspace]
+
+[[bin]]
+name = "cassius"
+path = "src/main.rs"
+
+[dependencies]
+# 暂不需要依赖：打印直接写 NS16550 的 MMIO。
