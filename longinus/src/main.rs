@@ -95,6 +95,7 @@ extern "C" fn rust_main(hart_id: usize, fdt: usize) -> ! {
     );
 
     check_host_ram();
+    check_covh();
     check_confidential_region();
 
     crate::println!("[longinus] 所有检查都走完了（不该走到这里：第 2 条是终局的）");
@@ -168,6 +169,47 @@ extern "C" fn longinus_vs_trap_report(cause: usize, epc: usize, tval: usize) -> 
         tval
     );
     halt()
+}
+
+/// 检查 3：COVH 的 `get_tsm_info`——顺带证明"TSM 能安全写宿主内存"。
+///
+/// 这也是 `docs/covh-covg-abi-v0.md` 里的第一条验收：Smepmp 下 M 平时读不了宿主内存，
+/// 必须靠 entry 6 的临时开关（清 R 位）才能写进来。
+fn check_covh() {
+    /// COVH = ASCII "COVH"。
+    const EXT_COVH: usize = 0x434f_5648;
+    /// FID 0。
+    const FID_GET_TSM_INFO: usize = 0;
+
+    let mut info = [0u32; 12]; // 48 字节
+    let (error, value): (usize, usize);
+    // SAFETY: `info` 是本地可写缓冲，8 字节对齐；只发一条 ecall。
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            inlateout("a0") info.as_mut_ptr() as usize => error,
+            inlateout("a1") 48usize => value,
+            in("a6") FID_GET_TSM_INFO,
+            in("a7") EXT_COVH,
+            options(nostack)
+        );
+    }
+    let caps = (info[4] as u64) | ((info[5] as u64) << 32);
+    let max_vcpus = (info[8] as u64) | ((info[9] as u64) << 32);
+    crate::println!(
+        "[longinus] COVH get_tsm_info：a0={:#x} a1={} state={} impl={:#x} caps={:#x} vcpus={}",
+        error,
+        value,
+        info[0],
+        info[1],
+        caps,
+        max_vcpus
+    );
+    if error != 0 || value != 48 || info[0] != 2 || caps != 1 || max_vcpus != 1 {
+        crate::println!("[longinus] FAIL 3：get_tsm_info 的返回不符合 ABI 草案");
+        halt();
+    }
+    crate::println!("[longinus] PASS 3：COVH get_tsm_info 返回 48 字节，state=2 caps=1");
 }
 
 /// 装 `stvec`（direct 模式，基地址 4 字节对齐）。

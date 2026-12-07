@@ -14,6 +14,7 @@
 #![no_main]
 
 mod console;
+mod covh;
 mod fdt;
 mod hart;
 mod init;

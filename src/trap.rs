@@ -38,10 +38,7 @@ unsafe extern "C" {
     fn atfield_trap_vector();
 }
 
-/// COVH / COVG 的 SBI 扩展号（ASCII "COVH"/"COVG"）。
-///
-/// **暂定**：等 `docs/` 里的 COVH/COVG ABI 定稿后再对齐官方编号。
-const EID_COVH: usize = 0x434f_5648;
+/// COVG 的扩展号（ASCII "COVG"）。COVH 的常量在 `covh` 模块里（那边才是它的归属）。
 const EID_COVG: usize = 0x434f_5647;
 
 /// 固件原来的 `mtvec`（接管前的值）。转发期间临时切回去。
@@ -166,7 +163,7 @@ fn classify(source: Source, interrupt: bool, code: usize, mtval: usize, eid: usi
     match code {
         // ecall from S：EID 决定去 COVH 还是 SBI
         9 => match eid {
-            EID_COVH => Semantics::CovhCall,
+            crate::covh::EXT_COVH => Semantics::CovhCall,
             EID_COVG => Semantics::CovgCall,
             _ => Semantics::SbiCall,
         },
@@ -327,7 +324,11 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
                 1
             }
         }
-        Semantics::CovhCall | Semantics::CovgCall => {
+        Semantics::CovhCall => {
+            crate::println!("TRAP: COVH 调用（FID {}，EID {:#x}）→ TSM", frame.regs[16], eid);
+            crate::covh::handle(frame)
+        }
+        Semantics::CovgCall => {
             crate::println!(
                 "TRAP: {} 的 EID {:#x} 已到 TSM，但 ABI 还没实现 → 返回 NOT_SUPPORTED",
                 semantics.name(),
@@ -364,9 +365,7 @@ fn forward(frame: &mut TrapFrame) -> usize {
 
     let hook = FOREIGN_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if hook == 0 {
-        crate::println!(
-            "\x1b[31m!! TRAP: 固件没有提供转发入口（a3 = 0），停机\x1b[0m"
-        );
+        crate::println!("\x1b[31m!! TRAP: 固件没有提供转发入口（a3 = 0），停机\x1b[0m");
         return 1;
     }
 
