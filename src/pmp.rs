@@ -349,6 +349,42 @@ fn program_chain(verbose: bool) {
     }
 }
 
+/// entry 6（宿主 RAM）在 `pmpcfg0` 里的开关位：byte 6 的 **R** 位（总 bit 48）。
+///
+/// 这里有个 Smepmp 特有的反直觉点：从"S/U 独占 RWX"（`0b0111`）切到"双方共享 RW"
+/// （`0b0110`）**不是清 X，而是清 R**。查 `norm:mml_truth_table`：
+///   `L=0,R=1,W=1,X=1` → M 拒绝、S/U RWX
+///   `L=0,R=0,W=1,X=1` → M 与 S/U 都可 RW（双方都不能执行）
+const HOST_RAM_R_BIT: usize = 6 * 8;
+
+/// **临时**允许 M 访问宿主内存，用完必须 [`close_host_ram`]。
+///
+/// 为什么需要：Smepmp 的真值表里没有"M 与 S/U 同时 RWX"。宿主 RAM 平时是
+/// `SU_ONLY_RWX`（S/U 可读写执行、**M 拒绝**），这是"宿主能跑、TSM 不碰宿主内存"的写法；
+/// 但 COVH 的缓冲区、promote 要搬的内存、固件代替宿主做非对齐模拟，都需要 M 能读写。
+///
+/// 做法：把 entry 6 的 R 位清掉 → `SHARED_RW`（`0b0110`：M 与 S/U 都可读写、都没有 X）。
+/// 打开期间 S/U 失去执行权——宿主此刻不在跑，没有影响。
+///
+/// # Safety
+///
+/// 调用方必须保证：宿主不在本 hart 上执行，且返回 HS 之前一定调用 [`close_host_ram`]。
+pub fn open_host_ram_for_tsm() {
+    let cfg0 = read_csr!("0x3a0");
+    write_csr!("0x3a0", cfg0 & !(1 << HOST_RAM_R_BIT));
+    // PMP 变更要对后续访存有序（RISC-V 特权规范 3.7.2 的建议）。
+    // SAFETY: `sfence.vma` 在 M 模式可以执行，且不依赖任何地址翻译状态。
+    unsafe { core::arch::asm!("sfence.vma", options(nostack)) };
+}
+
+/// 关回去：entry 6 恢复成 `SU_ONLY_RWX`（M 不可访问宿主内存）。
+pub fn close_host_ram() {
+    let cfg0 = read_csr!("0x3a0");
+    write_csr!("0x3a0", cfg0 | (1 << HOST_RAM_R_BIT));
+    // SAFETY: 同上。
+    unsafe { core::arch::asm!("sfence.vma", options(nostack)) };
+}
+
 /// boot hart 的路径：打完整信息。
 pub fn install() {
     program_chain(true);
