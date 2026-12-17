@@ -3,15 +3,18 @@
 use core::mem::{offset_of, size_of};
 
 use crate::covh::{
-    SBI_ERR_FAILED, SBI_ERR_INVALID_ADDRESS, SBI_ERR_INVALID_PARAM, SBI_ERR_NOT_SUPPORTED,
+    SBI_ERR_ALREADY_STARTED, SBI_ERR_ALREADY_STOPPED, SBI_ERR_DENIED, SBI_ERR_FAILED,
+    SBI_ERR_INVALID_ADDRESS, SBI_ERR_INVALID_PARAM, SBI_ERR_NOT_SUPPORTED, SBI_ERR_OUT_OF_MEMORY,
     SBI_SUCCESS,
 };
-use crate::gstage::{self, GStageTable, pte};
+use crate::gstage::{self, GStageError, GStageTable, pte};
 use crate::hart::TrapFrame;
-use crate::page_info::{self, PAGE_SIZE, TvmId};
+use crate::layout;
+use crate::oram::{self, OramError};
+use crate::page_info::{self, PAGE_SIZE, PageError, TvmId};
 use crate::pool;
 use crate::sha384::{DIGEST_LEN, Sha384, hmac_sha384};
-use crate::tvm::{self, INITIAL_MSMT_COUNT, MSMT_REG_COUNT, RUNTIME_MSMT_COUNT};
+use crate::tvm::{self, INITIAL_MSMT_COUNT, MSMT_REG_COUNT, OramBinding, RUNTIME_MSMT_COUNT};
 
 pub const EXT_COVG: usize = 0x434f_5647;
 
@@ -19,6 +22,10 @@ const FID_GET_ATTCAPS: usize = 6;
 const FID_EXTEND_MEASUREMENT: usize = 7;
 const FID_GET_EVIDENCE: usize = 8;
 const FID_READ_MEASUREMENT: usize = 10;
+const FID_ORAM_GET_INFO: usize = 0x100;
+const FID_ORAM_ENABLE: usize = 0x101;
+const FID_ORAM_DISABLE: usize = 0x102;
+const FID_ORAM_GET_STATS: usize = 0x103;
 
 const HASH_ALG_SHA384: u32 = 0;
 const ATTEST_FORMAT_ATFIELD_RAW: u32 = 1 << 16;
@@ -74,6 +81,28 @@ struct AtfEvidence {
     tag: [u8; DIGEST_LEN],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OramInfo {
+    magic: u32,
+    version: u32,
+    caps: u32,
+    state: u32,
+    block_size: u32,
+    mode: u32,
+    win_size: u64,
+    active_gpa: u64,
+    active_size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OramStats {
+    access: u64,
+    store: u64,
+    epoch: u64,
+}
+
 const _: () = {
     assert!(size_of::<MeasurementRegisterDescriptor>() == 12);
     assert!(size_of::<AttestationCapabilities>() == 336);
@@ -89,6 +118,12 @@ const _: () = {
     assert!(offset_of!(AtfEvidence, challenge) == 24);
     assert!(offset_of!(AtfEvidence, measurements) == 72);
     assert!(offset_of!(AtfEvidence, tag) == 312);
+
+    assert!(size_of::<OramInfo>() == 48);
+    assert!(offset_of!(OramInfo, win_size) == 24);
+    assert!(offset_of!(OramInfo, active_gpa) == 32);
+    assert!(offset_of!(OramInfo, active_size) == 40);
+    assert!(size_of::<OramStats>() == 24);
 };
 
 pub fn handle(frame: &mut TrapFrame, tvm_id: TvmId, hart_id: usize) {
@@ -111,6 +146,18 @@ pub fn handle(frame: &mut TrapFrame, tvm_id: TvmId, hart_id: usize) {
         FID_READ_MEASUREMENT => {
             read_measurement(tvm_id, hart_id, frame.regs[10], frame.regs[11], frame.regs[12])
         }
+        FID_ORAM_GET_INFO => oram_get_info(tvm_id, hart_id, frame.regs[10], frame.regs[11]),
+        FID_ORAM_ENABLE => oram_enable(
+            tvm_id,
+            hart_id,
+            frame.regs[10],
+            frame.regs[11],
+            frame.regs[12],
+            frame.regs[13],
+            frame.regs[14],
+        ),
+        FID_ORAM_DISABLE => oram_disable(tvm_id, hart_id),
+        FID_ORAM_GET_STATS => oram_get_stats(tvm_id, hart_id, frame.regs[10], frame.regs[11]),
         other => {
             let _ = other;
             crate::vprintln!("COVG: FID {} 未实现 → NOT_SUPPORTED", other);
@@ -391,4 +438,237 @@ fn read_measurement(
         out_gpa
     );
     (SBI_SUCCESS, DIGEST_LEN)
+}
+
+fn oram_get_info(
+    tvm_id: TvmId,
+    hart_id: usize,
+    info_gpa: usize,
+    info_size: usize,
+) -> (usize, usize) {
+    if info_size < size_of::<OramInfo>() {
+        return (SBI_ERR_INVALID_PARAM, 0);
+    }
+    let Some((gstage, binding, _)) = tvm::running_oram_state(tvm_id, hart_id) else {
+        return (SBI_ERR_FAILED, 0);
+    };
+    let out_hpa = match resolve_tvm_pages(&gstage, tvm_id, info_gpa, info_size, true) {
+        Ok(hpa) => hpa,
+        Err(err) => return (err, 0),
+    };
+    let hw = match oram::hardware_info() {
+        Ok(info) => info,
+        Err(err) => return (oram_to_sbi_err(err), 0),
+    };
+
+    let (active_gpa, active_size) = match binding {
+        Some(b) => (b.gpa as u64, b.size as u64),
+        None => (0, 0),
+    };
+    let info = OramInfo {
+        magic: hw.magic,
+        version: hw.version,
+        caps: hw.caps,
+        state: hw.state,
+        block_size: hw.block_size,
+        mode: hw.mode,
+        win_size: hw.win_size,
+        active_gpa,
+        active_size,
+    };
+
+    // SAFETY: `out_hpa` is a validated page-aligned writable confidential Data page while pool is OFF.
+    unsafe { (out_hpa as *mut OramInfo).write_volatile(info) };
+    (SBI_SUCCESS, size_of::<OramInfo>())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn oram_enable(
+    tvm_id: TvmId,
+    hart_id: usize,
+    gpa: usize,
+    size: usize,
+    mode: usize,
+    epoch_len: usize,
+    seed: usize,
+) -> (usize, usize) {
+    let win_size = layout::oram_win_size();
+    if !gpa.is_multiple_of(PAGE_SIZE)
+        || size == 0
+        || !size.is_multiple_of(PAGE_SIZE)
+        || size > win_size
+        || !(1..=3).contains(&mode)
+        || epoch_len > u32::MAX as usize
+    {
+        return (SBI_ERR_INVALID_PARAM, 0);
+    }
+    let Some(end) = gpa.checked_add(size) else {
+        return (SBI_ERR_INVALID_ADDRESS, 0);
+    };
+    if end > gstage::MAX_GPA {
+        return (SBI_ERR_INVALID_ADDRESS, 0);
+    }
+
+    let Some((mut gstage, existing, prev_msmt)) = tvm::running_oram_state(tvm_id, hart_id) else {
+        return (SBI_ERR_FAILED, 0);
+    };
+    if existing.is_some() {
+        return (SBI_ERR_ALREADY_STARTED, 0);
+    }
+
+    let pages = size / PAGE_SIZE;
+    for p in 0..pages {
+        if gstage.walk(gpa + p * PAGE_SIZE).is_some() {
+            return (SBI_ERR_INVALID_ADDRESS, 0);
+        }
+    }
+
+    let win_base = layout::oram_win_start();
+    for p in 0..pages {
+        let off = p * PAGE_SIZE;
+        if let Err(err) = gstage.map_oram_page(gpa + off, win_base + off) {
+            for r in 0..p {
+                let _ = gstage.unmap_oram_page(gpa + r * PAGE_SIZE);
+            }
+            let _ = tvm::commit_running_oram(tvm_id, hart_id, gstage, None, None);
+            return (gstage_to_sbi_err(err), 0);
+        }
+    }
+
+    let eff_seed = if seed == 0 { 1u64 } else { seed as u64 };
+    let hw = match oram::acquire_and_enable(tvm_id, mode as u32, epoch_len as u32, eff_seed) {
+        Ok(hw) => hw,
+        Err(err) => {
+            for r in 0..pages {
+                let _ = gstage.unmap_oram_page(gpa + r * PAGE_SIZE);
+            }
+            let _ = tvm::commit_running_oram(tvm_id, hart_id, gstage, None, None);
+            return (oram_to_sbi_err(err), 0);
+        }
+    };
+
+    crate::covh::flush_guest_tlb();
+
+    let mut hasher = Sha384::new();
+    hasher.update(&prev_msmt);
+    hasher.update(b"AT-FIELD-ORAM-ENABLE-V1");
+    hasher.update(&hw.magic.to_le_bytes());
+    hasher.update(&hw.version.to_le_bytes());
+    hasher.update(&hw.mode.to_le_bytes());
+    hasher.update(&hw.block_size.to_le_bytes());
+    hasher.update(&(epoch_len as u32).to_le_bytes());
+    hasher.update(&eff_seed.to_le_bytes());
+    hasher.update(&(gpa as u64).to_le_bytes());
+    hasher.update(&(size as u64).to_le_bytes());
+    let next_msmt = hasher.finalize();
+
+    if !tvm::commit_running_oram(
+        tvm_id,
+        hart_id,
+        gstage,
+        Some(OramBinding { gpa, size }),
+        Some(next_msmt),
+    ) {
+        let _ = oram::disable_and_release(tvm_id);
+        return (SBI_ERR_FAILED, 0);
+    }
+
+    crate::vprintln!(
+        "COVG: tvm_id={} oram_enable → gpa={:#x} size={:#x} mode={} block={} B",
+        tvm_id.get(),
+        gpa,
+        size,
+        hw.mode,
+        hw.block_size
+    );
+    (SBI_SUCCESS, 0)
+}
+
+fn oram_disable(tvm_id: TvmId, hart_id: usize) -> (usize, usize) {
+    let Some((mut gstage, existing, prev_msmt)) = tvm::running_oram_state(tvm_id, hart_id) else {
+        return (SBI_ERR_FAILED, 0);
+    };
+    let Some(binding) = existing else {
+        return (SBI_ERR_ALREADY_STOPPED, 0);
+    };
+
+    if let Err(err) = oram::quiesce(tvm_id) {
+        return (oram_to_sbi_err(err), 0);
+    }
+
+    let pages = binding.size / PAGE_SIZE;
+    for p in 0..pages {
+        let _ = gstage.unmap_oram_page(binding.gpa + p * PAGE_SIZE);
+    }
+    crate::covh::flush_guest_tlb();
+
+    if let Err(err) = oram::disable_and_release(tvm_id) {
+        return (oram_to_sbi_err(err), 0);
+    }
+
+    let mut hasher = Sha384::new();
+    hasher.update(&prev_msmt);
+    hasher.update(b"AT-FIELD-ORAM-DISABLE-V1");
+    hasher.update(&(binding.gpa as u64).to_le_bytes());
+    hasher.update(&(binding.size as u64).to_le_bytes());
+    let next_msmt = hasher.finalize();
+
+    if !tvm::commit_running_oram(tvm_id, hart_id, gstage, None, Some(next_msmt)) {
+        return (SBI_ERR_FAILED, 0);
+    }
+
+    crate::vprintln!(
+        "COVG: tvm_id={} oram_disable → gpa={:#x} size={:#x} 已解映射并复位",
+        tvm_id.get(),
+        binding.gpa,
+        binding.size
+    );
+    (SBI_SUCCESS, 0)
+}
+
+fn oram_get_stats(
+    tvm_id: TvmId,
+    hart_id: usize,
+    stats_gpa: usize,
+    stats_size: usize,
+) -> (usize, usize) {
+    if stats_size < size_of::<OramStats>() {
+        return (SBI_ERR_INVALID_PARAM, 0);
+    }
+    let Some((gstage, _, _)) = tvm::running_oram_state(tvm_id, hart_id) else {
+        return (SBI_ERR_FAILED, 0);
+    };
+    let out_hpa = match resolve_tvm_pages(&gstage, tvm_id, stats_gpa, stats_size, true) {
+        Ok(hpa) => hpa,
+        Err(err) => return (err, 0),
+    };
+    let hw_stats = match oram::stats(tvm_id) {
+        Ok(s) => s,
+        Err(err) => return (oram_to_sbi_err(err), 0),
+    };
+
+    let stats = OramStats {
+        access: hw_stats.access,
+        store: hw_stats.store,
+        epoch: hw_stats.epoch,
+    };
+    // SAFETY: `out_hpa` is a validated page-aligned writable confidential Data page while pool is OFF.
+    unsafe { (out_hpa as *mut OramStats).write_volatile(stats) };
+    (SBI_SUCCESS, size_of::<OramStats>())
+}
+
+fn oram_to_sbi_err(err: OramError) -> usize {
+    match err {
+        OramError::InvalidParam => SBI_ERR_INVALID_PARAM,
+        OramError::Busy | OramError::NotOwner => SBI_ERR_DENIED,
+        OramError::NotReady => SBI_ERR_FAILED,
+    }
+}
+
+fn gstage_to_sbi_err(err: GStageError) -> usize {
+    match err {
+        GStageError::Pool(PageError::OutOfMemory) => SBI_ERR_OUT_OF_MEMORY,
+        GStageError::InvalidGpa | GStageError::InvalidHpa => SBI_ERR_INVALID_ADDRESS,
+        _ => SBI_ERR_FAILED,
+    }
 }

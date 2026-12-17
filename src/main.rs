@@ -11,7 +11,6 @@ mod hart;
 mod init;
 mod layout;
 mod mem;
-#[cfg(feature = "oram-smoke")]
 mod oram;
 mod page_info;
 mod pmp;
@@ -89,6 +88,7 @@ fn primary_main(hart_id: usize, fdt: usize) {
     }
 
     pmp::install();
+    oram::init();
     tvm::measure_tsm();
 
     #[cfg(feature = "verbose")]

@@ -19,7 +19,10 @@ pub const SBI_SUCCESS: usize = 0;
 pub const SBI_ERR_FAILED: usize = (-1isize) as usize;
 pub const SBI_ERR_NOT_SUPPORTED: usize = (-2isize) as usize;
 pub const SBI_ERR_INVALID_PARAM: usize = (-3isize) as usize;
+pub const SBI_ERR_DENIED: usize = (-4isize) as usize;
 pub const SBI_ERR_INVALID_ADDRESS: usize = (-5isize) as usize;
+pub const SBI_ERR_ALREADY_STARTED: usize = (-7isize) as usize;
+pub const SBI_ERR_ALREADY_STOPPED: usize = (-8isize) as usize;
 // Unnumbered in SBI 3.0 (-1..-14); -16 avoids colliding with standard codes.
 pub const SBI_ERR_OUT_OF_MEMORY: usize = (-16isize) as usize;
 
@@ -607,6 +610,9 @@ fn run_tvm_vcpu(frame: &mut TrapFrame) -> Result<(), usize> {
     );
 
     pmp::open_pool_for_tvm();
+    if target.oram_active {
+        pmp::open_oram_window_for_tvm();
+    }
     Ok(())
 }
 
@@ -620,8 +626,12 @@ pub fn handle_tvm_trap(frame: &mut TrapFrame) -> usize {
             Some(id) => id,
             None => crate::halt(),
         };
-        crate::covg::handle(frame, tvm_id, hart::current_id());
+        let hart_id = hart::current_id();
+        crate::covg::handle(frame, tvm_id, hart_id);
         pmp::open_pool_for_tvm();
+        if tvm::has_active_oram(tvm_id, hart_id) {
+            pmp::open_oram_window_for_tvm();
+        }
         return 0;
     }
 
@@ -767,21 +777,25 @@ fn write_hstatus(val: usize) {
     unsafe { asm!("csrw hstatus, {}", in(reg) val, options(nostack)) };
 }
 
-fn write_hgatp_and_fence(hgatp: usize) {
-    // SAFETY: Writing `hgatp` and flushing guest/VS TLBs in M-mode (H extension verified).
+pub fn flush_guest_tlb() {
+    // SAFETY: Flushing guest/VS TLBs in M-mode (H extension verified in init).
     unsafe {
         asm!(
-            "csrw hgatp, {}",
             ".option push",
             ".option arch, +h",
             "hfence.gvma",
             "hfence.vvma",
             ".option pop",
             "sfence.vma",
-            in(reg) hgatp,
             options(nostack)
         );
     }
+}
+
+fn write_hgatp_and_fence(hgatp: usize) {
+    // SAFETY: Writing `hgatp` in M-mode (H extension verified).
+    unsafe { asm!("csrw hgatp, {}", in(reg) hgatp, options(nostack)) };
+    flush_guest_tlb();
 }
 
 fn read_vs_csrs() -> VcpuState {

@@ -309,7 +309,6 @@ pub fn open_pool_for_tvm() {
     unsafe { core::arch::asm!("sfence.vma", options(nostack)) };
 }
 
-#[allow(dead_code)]
 pub fn open_oram_window_for_tvm() {
     let cfg2 = read_csr!("0x3a2");
     let next = (cfg2 & !(0xff << ORAM_WIN_SHIFT)) | (TVM_SU_TOR_CFG << ORAM_WIN_SHIFT);

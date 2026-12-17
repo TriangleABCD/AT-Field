@@ -133,6 +133,44 @@ impl GStageTable {
         self.insert_leaf(gpa, hpa, pte::LEAF_MMIO_RW)
     }
 
+    pub fn map_oram_page(&mut self, gpa: usize, hpa: usize) -> Result<(), GStageError> {
+        let win_start = crate::layout::oram_win_start();
+        let win_end = win_start + crate::layout::oram_win_size();
+        if !hpa.is_multiple_of(PAGE_SIZE) || !(win_start..win_end).contains(&hpa) {
+            return Err(GStageError::InvalidHpa);
+        }
+        // ORAM window holds sensitive data only (non-executable, X=0).
+        self.insert_leaf(gpa, hpa, pte::LEAF_MMIO_RW)
+    }
+
+    pub fn unmap_oram_page(&mut self, gpa: usize) -> Result<(), GStageError> {
+        if !gpa.is_multiple_of(PAGE_SIZE) || gpa >= MAX_GPA {
+            return Err(GStageError::InvalidGpa);
+        }
+        let (vpn2, vpn1, vpn0) = split_vpn(gpa);
+        let e2 = read_pte(self.root_pa, vpn2);
+        if e2 & pte::V == 0 || e2 & pte::RWX_MASK != 0 {
+            return Err(GStageError::InvalidGpa);
+        }
+        let e1 = read_pte(pte_to_pa(e2), vpn1);
+        if e1 & pte::V == 0 || e1 & pte::RWX_MASK != 0 {
+            return Err(GStageError::InvalidGpa);
+        }
+        let l0_pa = pte_to_pa(e1);
+        let e0 = read_pte(l0_pa, vpn0);
+        if e0 & pte::V == 0 || e0 & pte::RWX_MASK == 0 {
+            return Err(GStageError::InvalidGpa);
+        }
+        let win_start = crate::layout::oram_win_start();
+        let win_end = win_start + crate::layout::oram_win_size();
+        let hpa = pte_to_pa(e0);
+        if !(win_start..win_end).contains(&hpa) {
+            return Err(GStageError::InvalidHpa);
+        }
+        write_pte(l0_pa, vpn0, 0);
+        Ok(())
+    }
+
     fn insert_leaf(&mut self, gpa: usize, hpa: usize, flags: usize) -> Result<(), GStageError> {
         if !gpa.is_multiple_of(PAGE_SIZE) || gpa >= MAX_GPA {
             return Err(GStageError::InvalidGpa);

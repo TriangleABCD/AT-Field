@@ -93,10 +93,17 @@ impl VcpuState {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct OramBinding {
+    pub gpa: usize,
+    pub size: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct RunTarget {
     pub id: TvmId,
     pub hgatp: usize,
     pub exit_block: usize,
+    pub oram_active: bool,
     pub vcpu: VcpuState,
 }
 
@@ -109,6 +116,7 @@ pub struct Tvm {
     #[cfg_attr(not(feature = "verbose"), allow(dead_code))]
     data_pages: usize,
     measurements: [[u8; DIGEST_LEN]; MSMT_REG_COUNT],
+    oram: Option<OramBinding>,
     vcpu: VcpuState,
 }
 
@@ -132,6 +140,7 @@ impl Tvm {
             exit_block,
             data_pages,
             measurements,
+            oram: None,
             vcpu: VcpuState::new(entry_gpa),
         }
     }
@@ -261,6 +270,7 @@ pub fn acquire_for_run(raw_id: usize, hart_id: usize) -> Result<RunTarget, TvmEr
                     id: tvm.id,
                     hgatp: tvm.hgatp(),
                     exit_block: tvm.exit_block,
+                    oram_active: tvm.oram.is_some(),
                     vcpu: tvm.vcpu,
                 };
                 reg.slots[idx] = Slot::Active(tvm);
@@ -339,6 +349,68 @@ pub fn update_running_measurement(
     }
 }
 
+pub fn running_oram_state(
+    id: TvmId,
+    hart_id: usize,
+) -> Option<(GStageTable, Option<OramBinding>, [u8; DIGEST_LEN])> {
+    let idx = (id.get() as usize).checked_sub(1)?;
+    if idx >= MAX_TVMS {
+        return None;
+    }
+    let reg = REGISTRY.lock();
+    match reg.slots[idx] {
+        Slot::Active(tvm) if tvm.id == id && tvm.state == TvmState::Running { hart_id } => {
+            Some((tvm.gstage, tvm.oram, tvm.measurements[2]))
+        }
+        _ => None,
+    }
+}
+
+pub fn has_active_oram(id: TvmId, hart_id: usize) -> bool {
+    let Some(idx) = (id.get() as usize).checked_sub(1) else {
+        return false;
+    };
+    if idx >= MAX_TVMS {
+        return false;
+    }
+    let reg = REGISTRY.lock();
+    matches!(
+        reg.slots[idx],
+        Slot::Active(tvm)
+            if tvm.id == id && tvm.state == TvmState::Running { hart_id } && tvm.oram.is_some()
+    )
+}
+
+pub fn commit_running_oram(
+    id: TvmId,
+    hart_id: usize,
+    gstage: GStageTable,
+    oram: Option<OramBinding>,
+    oram_msmt: Option<[u8; DIGEST_LEN]>,
+) -> bool {
+    let Some(idx) = (id.get() as usize).checked_sub(1) else {
+        return false;
+    };
+    if idx >= MAX_TVMS {
+        return false;
+    }
+    let mut reg = REGISTRY.lock();
+    match reg.slots[idx] {
+        Slot::Active(mut tvm)
+            if tvm.id == id && tvm.state == TvmState::Running { hart_id } =>
+        {
+            tvm.gstage = gstage;
+            tvm.oram = oram;
+            if let Some(digest) = oram_msmt {
+                tvm.measurements[2] = digest;
+            }
+            reg.slots[idx] = Slot::Active(tvm);
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn destroy(raw_id: usize) -> Result<usize, TvmError> {
     let (idx, id) = Registry::slot_index(raw_id).ok_or(TvmError::NotFound)?;
 
@@ -355,6 +427,7 @@ pub fn destroy(raw_id: usize) -> Result<usize, TvmError> {
         }
     }
 
+    crate::oram::release_if_owner(id);
     let freed = pool::free_all_of(id);
 
     {
