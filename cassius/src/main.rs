@@ -5,29 +5,42 @@
 
 mod uart;
 
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
 global_asm!(include_str!("start.S"));
 
-pub const LINK_ADDRESS: usize = 0x9000_0000;
+const EID_SRST: usize = 0x5352_5354;
+const FID_SYSTEM_RESET: usize = 0;
+const RESET_TYPE_SHUTDOWN: usize = 0;
+const RESET_REASON_NONE: usize = 0;
 
 #[unsafe(no_mangle)]
-extern "C" fn rust_main(hart_id: usize, _arg: usize) -> ! {
-    crate::println!(
-        "[cassius] 启动：hart {}，链接地址 {:#x}",
-        hart_id,
-        LINK_ADDRESS
-    );
-    crate::println!("[cassius] 骨架就位：gp / sp / .bss / UART 都正常");
-    crate::println!("[cassius] 等 TSM 的 promote + run_tvm_vcpu 接上之后，我才真正以 VS-mode 跑起来");
+extern "C" fn rust_main(vcpu_id: usize, entry: usize) -> ! {
+    crate::println!("[cassius] boot: vcpu {}, entry {:#x}", vcpu_id, entry);
+    crate::println!("[cassius] shutdown");
+    sbi_shutdown()
+}
+
+fn sbi_shutdown() -> ! {
+    // SAFETY: Issues SBI System Reset Shutdown ecall; AT Field exits the TVM to host (kind=1).
+    unsafe {
+        asm!(
+            "ecall",
+            in("a0") RESET_TYPE_SHUTDOWN,
+            in("a1") RESET_REASON_NONE,
+            in("a6") FID_SYSTEM_RESET,
+            in("a7") EID_SRST,
+            options(nostack)
+        );
+    }
     halt()
 }
 
 fn halt() -> ! {
     loop {
-        // SAFETY: wfi is side-effect free.
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack)) }
+        // SAFETY: wfi is side-effect free (traps to TSM when mstatus.TW=1).
+        unsafe { asm!("wfi", options(nomem, nostack)) }
     }
 }
 
