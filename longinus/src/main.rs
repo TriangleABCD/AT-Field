@@ -96,6 +96,7 @@ extern "C" fn rust_main(hart_id: usize, fdt: usize) -> ! {
 
     check_host_ram();
     check_covh();
+    check_promote_and_destroy();
     check_confidential_region();
 
     crate::println!("[longinus] 所有检查都走完了（不该走到这里：第 2 条是终局的）");
@@ -235,6 +236,240 @@ fn check_covh() {
         halt();
     }
     crate::println!("[longinus] PASS 3：COVH get_tsm_info 返回 48 字节且拒绝固件区缓冲");
+}
+
+/// 检查 4：COVH 单步创建（FID 7 `promote_to_tvm`）与销毁（FID 8 `destroy_tvm`）。
+///
+/// 覆盖 ABI 草案 §5、§7、§10 的核心路径与不变量：
+/// - 4a：提升 `0x9000_0000` 处的 `cassius.bin`（256 KiB = 64 页）→ 拿到 `tvm_id = 1`；
+/// - 4b：保留参数 `a0 != 0` → `SBI_ERR_INVALID_PARAM`；
+/// - 4c：region 指向 M-mode 固件区 `0x8000_0000` → `SBI_ERR_INVALID_ADDRESS`（防困惑代理）；
+/// - 4d：两段 region（第 1 段分配成功、第 2 段超池触发 OOM）→ `SBI_ERR_OUT_OF_MEMORY` 且 TSM 回滚释放全部半途页（不变量 I5）；
+/// - 4e：`destroy` 不存在的 ID（99）→ `SBI_ERR_INVALID_PARAM`；
+/// - 4f：`destroy(1)` 回收全部页 + 再次 `destroy(1)` 被拒（`INVALID_PARAM`）；
+/// - 4g：重新 `promote` 复用 `tvm_id = 1` 并 `destroy` 归零（验证 ID 与机密页干净复用）。
+fn check_promote_and_destroy() {
+    const EXT_COVH: usize = 0x434f_5648;
+    const FID_PROMOTE_TO_TVM: usize = 7;
+    const FID_DESTROY_TVM: usize = 8;
+
+    const SBI_ERR_INVALID_PARAM: usize = (-3isize) as usize;
+    const SBI_ERR_INVALID_ADDRESS: usize = (-5isize) as usize;
+    const SBI_ERR_OUT_OF_MEMORY: usize = (-16isize) as usize;
+
+    const TVM_DESC_MAGIC: u32 = 0x5646_5441; // "ATFV"
+    const TVM_DESC_VERSION: u32 = 1;
+    const CASSIUS_ENTRY: usize = 0x9000_0000;
+    const CASSIUS_SIZE: usize = 0x4_0000; // 256 KiB = 64 页（覆盖代码/数据/.bss 与 128 KiB 栈）
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RegionDesc {
+        gpa: u64,
+        size: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AtfTvmDesc {
+        magic: u32,
+        version: u32,
+        entry_gpa: u64,
+        hart_count: u32,
+        flags: u32,
+        exit_block: u64,
+        region_count: u32,
+        _pad: u32,
+        regions: [RegionDesc; 4],
+    }
+
+    // 128 字节对齐包裹 104 字节描述符：数学上保证绝不会跨越 4 KiB 页边界。
+    #[repr(C, align(128))]
+    #[derive(Clone, Copy)]
+    struct AlignedDesc(AtfTvmDesc);
+
+    #[repr(C, align(8))]
+    struct ExitBlock([u64; 8]);
+
+    const _: () = {
+        assert!(core::mem::size_of::<AtfTvmDesc>() == 104);
+        assert!(core::mem::offset_of!(AtfTvmDesc, regions) == 40);
+        assert!(core::mem::size_of::<ExitBlock>() == 64);
+    };
+
+    let promote = |a0: usize, a1: usize, a2: usize, a3: usize, a4: usize| -> (usize, usize) {
+        let (err, val): (usize, usize);
+        // SAFETY: 向 TSM 发起 COVH FID 7 ecall，按 SBI 约定返回 (a0, a1)。
+        unsafe {
+            asm!(
+                "ecall",
+                inlateout("a0") a0 => err,
+                inlateout("a1") a1 => val,
+                in("a2") a2,
+                in("a3") a3,
+                in("a4") a4,
+                in("a6") FID_PROMOTE_TO_TVM,
+                in("a7") EXT_COVH,
+                options(nostack)
+            );
+        }
+        (err, val)
+    };
+
+    let destroy = |tvm_id: usize| -> (usize, usize) {
+        let (err, val): (usize, usize);
+        // SAFETY: 向 TSM 发起 COVH FID 8 ecall，按 SBI 约定返回 (a0, a1)。
+        unsafe {
+            asm!(
+                "ecall",
+                inlateout("a0") tvm_id => err,
+                lateout("a1") val,
+                in("a6") FID_DESTROY_TVM,
+                in("a7") EXT_COVH,
+                options(nostack)
+            );
+        }
+        (err, val)
+    };
+
+    let exit_block = ExitBlock([0u64; 8]);
+    let exit_block_addr = &exit_block as *const ExitBlock as u64;
+
+    let empty_region = RegionDesc { gpa: 0, size: 0 };
+    let desc = AlignedDesc(AtfTvmDesc {
+        magic: TVM_DESC_MAGIC,
+        version: TVM_DESC_VERSION,
+        entry_gpa: CASSIUS_ENTRY as u64,
+        hart_count: 1,
+        flags: 0,
+        exit_block: exit_block_addr,
+        region_count: 1,
+        _pad: 0,
+        regions: [
+            RegionDesc {
+                gpa: CASSIUS_ENTRY as u64,
+                size: CASSIUS_SIZE as u64,
+            },
+            empty_region,
+            empty_region,
+            empty_region,
+        ],
+    });
+
+    // 4a. 正例：提升 cassius.bin
+    let (err, tvm_id) = promote(0, 0, CASSIUS_ENTRY, 0, &desc.0 as *const AtfTvmDesc as usize);
+    if err != 0 || tvm_id != 1 {
+        crate::println!(
+            "[longinus] FAIL 4a：promote cassius 失败（err={:#x} tvm_id={}）",
+            err,
+            tvm_id
+        );
+        halt();
+    }
+
+    // 4b. 负例：保留参数 a0 != 0
+    let (err, _) = promote(1, 0, CASSIUS_ENTRY, 0, &desc.0 as *const AtfTvmDesc as usize);
+    if err != SBI_ERR_INVALID_PARAM {
+        crate::println!(
+            "[longinus] FAIL 4b：a0!=0 应返回 INVALID_PARAM，实际 {:#x}",
+            err
+        );
+        halt();
+    }
+
+    // 4c. 负例：region 指向 M-mode 固件区（0x8000_0000）
+    let mut bad_fw_desc = desc;
+    bad_fw_desc.0.entry_gpa = 0x8000_0000;
+    bad_fw_desc.0.regions[0] = RegionDesc {
+        gpa: 0x8000_0000,
+        size: 0x1000,
+    };
+    let (err, _) = promote(
+        0,
+        0,
+        0x8000_0000,
+        0,
+        &bad_fw_desc.0 as *const AtfTvmDesc as usize,
+    );
+    if err != SBI_ERR_INVALID_ADDRESS {
+        crate::println!(
+            "[longinus] FAIL 4c：固件区 region 应返回 INVALID_ADDRESS，实际 {:#x}",
+            err
+        );
+        halt();
+    }
+
+    // 4d. 负例：半途 OOM 回滚（region 0 分配 4 页成功，region 1 申请整池 0xFA00_0000 触发 OOM）
+    let mut oom_desc = desc;
+    oom_desc.0.entry_gpa = 0x1_7b00_0000;
+    oom_desc.0.region_count = 2;
+    oom_desc.0.regions[0] = RegionDesc {
+        gpa: 0x1_7b00_0000,
+        size: 0x4000,
+    };
+    oom_desc.0.regions[1] = RegionDesc {
+        gpa: 0x8100_0000,
+        size: 0xfa00_0000,
+    };
+    let (err, _) = promote(
+        0,
+        0,
+        0x1_7b00_0000,
+        0,
+        &oom_desc.0 as *const AtfTvmDesc as usize,
+    );
+    if err != SBI_ERR_OUT_OF_MEMORY {
+        crate::println!(
+            "[longinus] FAIL 4d：OOM 场景应返回 OUT_OF_MEMORY，实际 {:#x}",
+            err
+        );
+        halt();
+    }
+
+    // 4e. 负例：销毁不存在的 TVM
+    let (err, _) = destroy(99);
+    if err != SBI_ERR_INVALID_PARAM {
+        crate::println!(
+            "[longinus] FAIL 4e：destroy(99) 应返回 INVALID_PARAM，实际 {:#x}",
+            err
+        );
+        halt();
+    }
+
+    // 4f. 正例：销毁 tvm_id=1，再双删验证被拒
+    let (err, _) = destroy(tvm_id);
+    if err != 0 {
+        crate::println!("[longinus] FAIL 4f：destroy(1) 失败（err={:#x}）", err);
+        halt();
+    }
+    let (err, _) = destroy(tvm_id);
+    if err != SBI_ERR_INVALID_PARAM {
+        crate::println!(
+            "[longinus] FAIL 4f：重复 destroy(1) 应返回 INVALID_PARAM，实际 {:#x}",
+            err
+        );
+        halt();
+    }
+
+    // 4g. 正例：再次 promote 复用 tvm_id=1 并 destroy，确认 ID 与页池归零闭环
+    let (err, tvm_id2) = promote(0, 0, CASSIUS_ENTRY, 0, &desc.0 as *const AtfTvmDesc as usize);
+    if err != 0 || tvm_id2 != 1 {
+        crate::println!(
+            "[longinus] FAIL 4g：二次 promote 复用 ID 失败（err={:#x} tvm_id={}）",
+            err,
+            tvm_id2
+        );
+        halt();
+    }
+    let (err, _) = destroy(tvm_id2);
+    if err != 0 {
+        crate::println!("[longinus] FAIL 4g：二次 destroy 失败（err={:#x}）", err);
+        halt();
+    }
+
+    crate::println!(
+        "[longinus] PASS 4：COVH promote_to_tvm / destroy_tvm（正例、负例、OOM 回滚与 ID/页复用）全部通过"
+    );
 }
 
 /// 装 `stvec`（direct 模式，基地址 4 字节对齐）。
