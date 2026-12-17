@@ -32,8 +32,6 @@ const TSM_VERSION: u32 = 0x0001_0000;
 
 /// `struct tsm_info` 的长度（12 个 32 位字段）。
 const TSM_INFO_LEN: usize = 48;
-/// 宿主 RAM（与 `linker.ld` 里的机密区起点一致）。
-const HOST_RAM: core::ops::Range<usize> = 0x8000_0000..0x1_8000_0000;
 
 /// 处理一条 `ecall from HS`（`a7` = COVH）。返回 0 = 恢复后 `mret`，1 = 停机。
 pub fn handle(frame: &mut TrapFrame) -> usize {
@@ -65,8 +63,19 @@ fn get_tsm_info(address: usize, len: usize) -> (usize, usize) {
         );
         return (SBI_ERR_INVALID_PARAM, 0);
     }
-    if !HOST_RAM.contains(&address) || !HOST_RAM.contains(&(address + TSM_INFO_LEN - 1)) {
-        crate::println!("COVH: get_tsm_info 缓冲区不在宿主 RAM（{:#x}）", address);
+    // 必须校验落在 entry 6 真正的宿主 RAM 内（排除固件 M-only 区间与机密区），并防加法溢出。
+    let host_ram = pmp::host_ram_range();
+    let Some(last) = address.checked_add(TSM_INFO_LEN - 1) else {
+        crate::println!("COVH: get_tsm_info 缓冲区地址溢出（{:#x}）", address);
+        return (SBI_ERR_INVALID_ADDRESS, 0);
+    };
+    if !host_ram.contains(&address) || !host_ram.contains(&last) {
+        crate::println!(
+            "COVH: get_tsm_info 缓冲区不在宿主 RAM [{:#x}, {:#x})（{:#x}）",
+            host_ram.start,
+            host_ram.end,
+            address
+        );
         return (SBI_ERR_INVALID_ADDRESS, 0);
     }
 

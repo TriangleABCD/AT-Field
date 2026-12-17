@@ -283,11 +283,14 @@ fn program_chain(verbose: bool) {
     let host_ram_cfg = entry_at(HOST_RAM, read_csr!("0x3a0"), read_csr!("0x3a2"));
     let host_ram_top = read_csr!("0x3b6") << 2;
     let firmware_start = read_csr!("0x3b2") << 2;
+    let firmware_end = read_csr!("0x3b5") << 2;
     if host_ram_cfg.match_mode != Match::Tor
         || host_ram_cfg.locked
         || !(host_ram_cfg.read && host_ram_cfg.write && host_ram_cfg.execute)
         || host_ram_top != crate::layout::conf_end()
         || firmware_start <= crate::layout::oram_cfg_end()
+        || firmware_end <= firmware_start
+        || firmware_end >= crate::layout::conf_start()
     {
         crate::println!(
             "\x1b[31m!! PMP: 固件链条形状不符预期（entry {} A={} {} L={} top={:#x}，期望 TOR RWX L=0 top={:#x}；固件起点={:#x}）\x1b[0m",
@@ -356,6 +359,17 @@ fn program_chain(verbose: bool) {
 ///   `L=0,R=1,W=1,X=1` → M 拒绝、S/U RWX
 ///   `L=0,R=0,W=1,X=1` → M 与 S/U 都可 RW（双方都不能执行）
 const HOST_RAM_R_BIT: usize = 6 * 8;
+
+/// 宿主可用的非机密 RAM 区间（entry 6 的真实 TOR 范围：`[pmpaddr5 << 2, conf_start)`）。
+///
+/// 刻意排除了 `[0x8000_0000, pmpaddr5 << 2)` 处的 M-mode 固件区间（entry 3/4/5）：
+/// 若只按 `0x8000_0000` 起校验，恶意宿主可借 COVH 缓冲写穿固件的 `M_ONLY_RW` 数据区
+/// 或撞击固件代码区导致 TSM 停机（困惑代理）。
+pub fn host_ram_range() -> core::ops::Range<usize> {
+    let start = read_csr!("0x3b5") << 2;
+    let end = crate::layout::conf_start();
+    start..end
+}
 
 /// **临时**允许 M 访问宿主内存，用完必须 [`close_host_ram`]。
 ///
