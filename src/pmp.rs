@@ -89,7 +89,7 @@ pub(crate) mod smepmp {
 }
 
 /// `pmpcfg.A` 的 TOR 编码（bit4:3 = 01）。
-const TOR_FIELD: usize = 0x08;
+pub(crate) const TOR_FIELD: usize = 0x08;
 
 /// 每个条目要写入的配置字节（含 A 字段）。下标就是条目编号。
 ///

@@ -23,7 +23,7 @@
 use core::mem::size_of;
 
 use crate::layout;
-use crate::pmp::smepmp;
+use crate::pmp::{TOR_FIELD, smepmp};
 
 /// 宿主 RAM 条目：固件铺好的 6 号，`L=0`，切换时可拨动。
 pub const HOST_RAM_ENTRY: usize = 6;
@@ -144,7 +144,7 @@ pub fn plan(windows: &[Window]) -> Result<Plan, PlanError> {
         HOST_RAM_ENTRY,
         layout::conf_start(),
         if windows.is_empty() {
-            smepmp::SU_ONLY_RWX
+            smepmp::SU_ONLY_RWX | TOR_FIELD
         } else {
             smepmp::OFF
         },
@@ -153,7 +153,10 @@ pub fn plan(windows: &[Window]) -> Result<Plan, PlanError> {
 
     let pool_start = layout::pool_start();
     let pool_end = layout::conf_end();
-    let mut cursor = pool_start;
+    // entry 9 的 TOR 下界来自已锁死的 pmpaddr8（`tsm_data_end`），其后是 32 MiB ORAM 窗口，
+    // 再往后才是 `pool_start`。cursor 必须从 `tsm_data_end` 起算，否则首窗口位于 `pool_start`
+    // 时会把 ORAM 窗口一并放行给 TVM。
+    let mut cursor = layout::tsm_data_end();
     let mut entry = FIRST_POOL_ENTRY;
 
     for window in windows {
@@ -170,7 +173,11 @@ pub fn plan(windows: &[Window]) -> Result<Plan, PlanError> {
                 entry,
                 window.start(),
                 smepmp::OFF,
-                "页池空闲",
+                if cursor == layout::tsm_data_end() {
+                    "ORAM 窗口 + 池前间隙（关）"
+                } else {
+                    "页池空闲"
+                },
             )?;
             entry += 1;
         }
@@ -179,7 +186,7 @@ pub fn plan(windows: &[Window]) -> Result<Plan, PlanError> {
             &mut len,
             entry,
             window.end(),
-            smepmp::SU_ONLY_RWX,
+            smepmp::SU_ONLY_RWX | TOR_FIELD,
             "TVM 窗口",
         )?;
         entry += 1;
