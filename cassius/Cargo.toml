@@ -13,5 +13,9 @@ description = "Cassius — a TVM-side test workload that probes the AT Field TSM
 name = "cassius"
 path = "src/main.rs"
 
+[features]
+default = []
+self-tests = []
+
 [dependencies]
 # 暂不需要依赖：打印直接写 NS16550 的 MMIO。
