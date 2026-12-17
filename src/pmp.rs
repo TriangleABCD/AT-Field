@@ -20,6 +20,7 @@ macro_rules! write_csr {
 }
 
 pub const MSECCFG_MML: usize = 1 << 0;
+#[cfg(feature = "verbose")]
 pub const MSECCFG_MMWP: usize = 1 << 1;
 pub const MSECCFG_RLB: usize = 1 << 2;
 
@@ -100,6 +101,7 @@ impl Match {
 
 #[derive(Clone, Copy)]
 struct Entry {
+    #[cfg(feature = "verbose")]
     index: usize,
     locked: bool,
     match_mode: Match,
@@ -110,7 +112,9 @@ struct Entry {
 
 impl Entry {
     fn from_byte(index: usize, byte: usize) -> Self {
+        let _ = index;
         Self {
+            #[cfg(feature = "verbose")]
             index,
             locked: byte & 0x80 != 0,
             match_mode: Match::from_bits((byte >> 3) & 0b11),
@@ -142,6 +146,7 @@ impl Entry {
     }
 }
 
+#[cfg(feature = "verbose")]
 pub fn report() {
     let mseccfg = read_mseccfg();
     crate::println!(
@@ -232,7 +237,7 @@ fn program_chain(verbose: bool) {
     }
 
     if verbose {
-        crate::println!("PMP: 需要 Smepmp（mseccfg）；-cpu 未开 smepmp 时下一句就会 trap");
+        crate::vprintln!("PMP: 需要 Smepmp（mseccfg）；-cpu 未开 smepmp 时下一句就会 trap");
     }
 
     // Set RLB before writing L=1 M-only executable entries, then enable MML and clear RLB.
@@ -324,12 +329,14 @@ pub fn close_pool_for_tvm() {
     }
 }
 
+#[cfg(feature = "mem-smoke")]
 pub fn is_pool_open_for_tvm() -> bool {
     let cfg2 = read_csr!("0x3a2");
     let mask = (0xff << ORAM_WIN_SHIFT) | (0xff << TVM_POOL_SHIFT);
     cfg2 & mask != 0
 }
 
+#[cfg(feature = "mem-smoke")]
 fn verify_pool_switch() {
     let before = read_csr!("0x3a2");
     if is_pool_open_for_tvm() {
@@ -360,13 +367,15 @@ fn verify_pool_switch() {
 
 pub fn install() {
     program_chain(true);
+    #[cfg(feature = "mem-smoke")]
     verify_pool_switch();
-    crate::println!("PMP: Smepmp 已开启（MML=1、RLB=0）：L=1 从此是 M 独占");
+    crate::vprintln!("PMP: Smepmp 已开启（MML=1、RLB=0）：L=1 从此是 M 独占");
 }
 
 pub fn install_on_hart(hart_id: usize) {
+    let _ = hart_id;
     program_chain(false);
-    crate::println!(
+    crate::vprintln!(
         "PMP: hart {} 已装链并锁死（mseccfg={:#x}，MML=1）",
         hart_id,
         read_mseccfg()

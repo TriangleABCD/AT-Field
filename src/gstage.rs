@@ -3,7 +3,9 @@
 use crate::page_info::{self, Kind, PAGE_SIZE, PageError, TvmId};
 use crate::pool::{self, PageRange};
 
+#[allow(dead_code)]
 pub const HGATP_MODE_SV39X4: usize = 8usize << 60;
+#[allow(dead_code)]
 pub const HGATP_VMID_SHIFT: usize = 44;
 
 pub const MAX_GPA: usize = 1usize << 41;
@@ -80,6 +82,7 @@ impl GStageTable {
         self.table_pages
     }
 
+    #[allow(dead_code)]
     pub const fn hgatp(&self) -> usize {
         let vmid = self.owner.get() as usize;
         HGATP_MODE_SV39X4 | (vmid << HGATP_VMID_SHIFT) | (self.root_pa >> 12)

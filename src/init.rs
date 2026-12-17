@@ -26,6 +26,7 @@ pub struct Range {
 
 const EMPTY_RANGE: Range = Range { start: 0, end: 0 };
 
+#[cfg_attr(not(feature = "verbose"), allow(dead_code))]
 pub struct Info {
     pub claimed_totalsize: u32,
     pub struct_range: (usize, usize),
@@ -404,7 +405,7 @@ const MISA_C: usize = 1 << 2;
 const MISA_H: usize = 1 << 7;
 const MISA_M: usize = 1 << 12;
 
-pub fn report(fdt: usize) {
+pub fn verify(fdt: usize) {
     let info = match parse(fdt) {
         Ok(info) => info,
         Err(reason) => {
@@ -417,54 +418,57 @@ pub fn report(fdt: usize) {
         }
     };
 
-    crate::println!(
-        "FDT: v{} 结构块 [{}..{})、字符串块 [{}..{})；头里声称 totalsize {}（= 交接区容量，**不采用**）",
-        info.version,
-        info.struct_range.0,
-        info.struct_range.1,
-        info.strings_range.0,
-        info.strings_range.1,
-        info.claimed_totalsize
-    );
-    crate::println!(
-        "FDT: 根 compatible 含 riscv-virtio = {}，model {} 字节",
-        info.virtio,
-        info.model_len
-    );
-    for index in 0..info.memory_count {
-        let range = info.memory[index];
+    #[cfg(feature = "verbose")]
+    {
         crate::println!(
-            "FDT: /memory 段 {}：[{:#x}, {:#x}) 共 {:#x} 字节",
-            index,
-            range.start,
-            range.end,
-            range.end - range.start
+            "FDT: v{} 结构块 [{}..{})、字符串块 [{}..{})；头里声称 totalsize {}（= 交接区容量，**不采用**）",
+            info.version,
+            info.struct_range.0,
+            info.struct_range.1,
+            info.strings_range.0,
+            info.strings_range.1,
+            info.claimed_totalsize
+        );
+        crate::println!(
+            "FDT: 根 compatible 含 riscv-virtio = {}，model {} 字节",
+            info.virtio,
+            info.model_len
+        );
+        for index in 0..info.memory_count {
+            let range = info.memory[index];
+            crate::println!(
+                "FDT: /memory 段 {}：[{:#x}, {:#x}) 共 {:#x} 字节",
+                index,
+                range.start,
+                range.end,
+                range.end - range.start
+            );
+        }
+        crate::println!(
+            "FDT: /cpus：{} 个 cpu，timebase {:#x}",
+            info.harts,
+            info.timebase
+        );
+        for index in 0..info.reserved_count {
+            let range = info.reserved[index];
+            crate::println!(
+                "FDT: /reserved-memory 段 {}{}：[{:#x}, {:#x})",
+                index,
+                if info.no_map[index] {
+                    "（no-map）"
+                } else {
+                    ""
+                },
+                range.start,
+                range.end
+            );
+        }
+        crate::println!(
+            "FDT: /chosen = {}，stdout-path = {}",
+            info.has_chosen,
+            info.has_stdout
         );
     }
-    crate::println!(
-        "FDT: /cpus：{} 个 cpu，timebase {:#x}",
-        info.harts,
-        info.timebase
-    );
-    for index in 0..info.reserved_count {
-        let range = info.reserved[index];
-        crate::println!(
-            "FDT: /reserved-memory 段 {}{}：[{:#x}, {:#x})",
-            index,
-            if info.no_map[index] {
-                "（no-map）"
-            } else {
-                ""
-            },
-            range.start,
-            range.end
-        );
-    }
-    crate::println!(
-        "FDT: /chosen = {}，stdout-path = {}",
-        info.has_chosen,
-        info.has_stdout
-    );
 
     let misa = csr_misa();
     let has_m = misa & MISA_M != 0;
@@ -474,7 +478,7 @@ pub fn report(fdt: usize) {
     let mhartid: usize;
     // SAFETY: `mhartid` is a read-only M-mode CSR.
     unsafe { asm!("csrr {}, 0xf14", out(reg) mhartid, options(nomem, nostack)) };
-    crate::println!(
+    crate::vprintln!(
         "CAP: misa = {:#x}（M {} / A {} / C {} / H {}），mhartid {}",
         misa,
         if has_m { "✓" } else { "✗" },
@@ -524,7 +528,7 @@ pub fn report(fdt: usize) {
         );
         failures += 1;
     } else {
-        crate::println!(
+        crate::vprintln!(
             "FDT: 机密区 [{:#x}, {:#x}) 在 /memory 之内（linker.ld 与 -m 一致）",
             conf_start,
             conf_end
@@ -543,7 +547,7 @@ pub fn report(fdt: usize) {
                 );
                 failures += 1;
             } else {
-                crate::println!(
+                crate::vprintln!(
                     "FDT: /chosen/atfield,confidential-region 与 linker.ld 一致（[{:#x}, {:#x})）",
                     range.start,
                     range.end
@@ -572,7 +576,7 @@ pub fn report(fdt: usize) {
     }
 
     if failures == 0 {
-        crate::println!("INIT: FDT 解析与能力校验 PASS");
+        crate::vprintln!("INIT: FDT 解析与能力校验 PASS");
     } else {
         crate::println!(
             "\x1b[31m!! INIT: FDT/能力校验失败（{} 项）\x1b[0m",

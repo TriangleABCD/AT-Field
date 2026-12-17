@@ -4,21 +4,18 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "AT Field — Attested Trust Field (可证信任场): a PMP-based RISC-V TSM"
+description = "AT Field — Attested Trust Field: a PMP-based RISC-V TSM"
 
 [workspace]
-members = []          # 同级 crate 成熟后逐个加入
+members = []
 resolver = "3"
 
 [dependencies]
-# 无锁 once-cell（启动期安装 console 后端用）；后续 hart/TVM 状态也会需要
 spin = { version = "0.12", default-features = false, features = ["once", "mutex", "spin_mutex"] }
 
 [features]
 default = []
-# 把 ORAM 冒烟自检编进镜像。仅供调试：开着时测试代码属于被测镜像，
-# 不进信任根。打开方式：ATFIELD_FEATURES=oram-smoke ./run_cove/build.sh
+verbose = []
 oram-smoke = []
-# 把页池分配接口的自检编进镜像（M3）。同样只在调试时开：
-# ATFIELD_FEATURES=mem-smoke ./run_cove/build.sh
 mem-smoke = []
+self-tests = ["mem-smoke", "oram-smoke", "verbose"]

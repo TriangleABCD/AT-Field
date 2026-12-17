@@ -103,7 +103,8 @@ pub fn handle(frame: &mut TrapFrame) -> usize {
         FID_PROMOTE_TO_TVM => promote_to_tvm(frame),
         FID_DESTROY_TVM => destroy_tvm(frame.regs[10]),
         other => {
-            crate::println!(
+            let _ = other;
+            crate::vprintln!(
                 "COVH: FID {} 未实现（v0 只做单步创建：0=get_tsm_info、7=promote、8=destroy、15=run）",
                 other
             );
@@ -118,7 +119,7 @@ pub fn handle(frame: &mut TrapFrame) -> usize {
 
 fn get_tsm_info(address: usize, len: usize) -> (usize, usize) {
     if !address.is_multiple_of(8) || len < TSM_INFO_LEN {
-        crate::println!(
+        crate::vprintln!(
             "COVH: get_tsm_info 参数不合法（addr {:#x}，len {}）",
             address,
             len
@@ -127,7 +128,7 @@ fn get_tsm_info(address: usize, len: usize) -> (usize, usize) {
     }
     let host_ram = pmp::host_ram_range();
     if !range_in_host_ram(address, TSM_INFO_LEN, &host_ram) {
-        crate::println!(
+        crate::vprintln!(
             "COVH: get_tsm_info 缓冲区不在宿主 RAM [{:#x}, {:#x})（{:#x}）",
             host_ram.start,
             host_ram.end,
@@ -157,7 +158,7 @@ fn get_tsm_info(address: usize, len: usize) -> (usize, usize) {
         }
     }
 
-    crate::println!("COVH: get_tsm_info → 往宿主 {:#x} 写了 48 字节", address);
+    crate::vprintln!("COVH: get_tsm_info → 往宿主 {:#x} 写了 48 字节", address);
     (SBI_SUCCESS, TSM_INFO_LEN)
 }
 
@@ -169,7 +170,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
     let desc_addr = frame.regs[14];
 
     if fdt_addr != 0 || tap_addr != 0 || tvm_identity_addr != 0 {
-        crate::println!(
+        crate::vprintln!(
             "COVH: promote_to_tvm 保留参数非零（a0={:#x} a1={:#x} a3={:#x}）",
             fdt_addr,
             tap_addr,
@@ -183,7 +184,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
     unsafe { core::arch::asm!("csrr {}, hgatp", out(reg) hgatp, options(nomem, nostack)) };
     let hgatp_mode = hgatp >> 60;
     if hgatp_mode != 0 && hgatp_mode != 8 {
-        crate::println!(
+        crate::vprintln!(
             "COVH: promote_to_tvm 不支持的宿主 hgatp.MODE={}",
             hgatp_mode
         );
@@ -192,7 +193,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
 
     if !desc_addr.is_multiple_of(8) || (desc_addr & (PAGE_SIZE - 1)) + size_of::<TvmDesc>() > PAGE_SIZE
     {
-        crate::println!(
+        crate::vprintln!(
             "COVH: promote_to_tvm 描述符未 8 字节对齐或跨页（a4={:#x}）",
             desc_addr
         );
@@ -200,7 +201,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
     }
     let host_ram = pmp::host_ram_range();
     if !range_in_host_ram(desc_addr, size_of::<TvmDesc>(), &host_ram) {
-        crate::println!(
+        crate::vprintln!(
             "COVH: promote_to_tvm 描述符不在宿主 RAM [{:#x}, {:#x})（a4={:#x}）",
             host_ram.start,
             host_ram.end,
@@ -226,7 +227,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
         || region_count == 0
         || region_count > MAX_REGIONS
     {
-        crate::println!(
+        crate::vprintln!(
             "COVH: promote_to_tvm 描述符字段非法（magic={:#x} ver={} entry={:#x}/a2={:#x} harts={} flags={:#x} regions={}）",
             desc.magic,
             desc.version,
@@ -241,7 +242,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
 
     let exit_block = desc.exit_block as usize;
     if !exit_block.is_multiple_of(8) || !range_in_host_ram(exit_block, EXIT_BLOCK_SIZE, &host_ram) {
-        crate::println!(
+        crate::vprintln!(
             "COVH: promote_to_tvm exit_block 非法（{:#x}，不在宿主 RAM 或未对齐）",
             exit_block
         );
@@ -257,7 +258,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
             || !size.is_multiple_of(PAGE_SIZE)
             || !range_in_host_ram(gpa, size, &host_ram)
         {
-            crate::println!(
+            crate::vprintln!(
                 "COVH: promote_to_tvm region[{}] 非法（gpa={:#x} size={:#x}，宿主 RAM [{:#x}, {:#x})）",
                 i,
                 gpa,
@@ -269,7 +270,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
         }
         let end = gpa + size;
         if end > gstage::MAX_GPA {
-            crate::println!(
+            crate::vprintln!(
                 "COVH: promote_to_tvm region[{}] 超出 Sv39x4 GPA 上限（end={:#x}）",
                 i,
                 end
@@ -280,7 +281,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
             let prev_gpa = desc.regions[j].gpa as usize;
             let prev_end = prev_gpa + desc.regions[j].size as usize;
             if gpa < prev_end && prev_gpa < end {
-                crate::println!(
+                crate::vprintln!(
                     "COVH: promote_to_tvm region[{}] 与 region[{}] 重叠（[{:#x},{:#x}) vs [{:#x},{:#x})）",
                     i,
                     j,
@@ -297,7 +298,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
         }
     }
     if !entry_covered || !entry_sepc.is_multiple_of(2) {
-        crate::println!(
+        crate::vprintln!(
             "COVH: promote_to_tvm entry_gpa={:#x} 未落在任何 region 内或未 2 字节对齐",
             entry_sepc
         );
@@ -307,7 +308,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
     let id = match tvm::reserve_id() {
         Ok(id) => id,
         Err(TvmError::TableFull) => {
-            crate::println!(
+            crate::vprintln!(
                 "COVH: promote_to_tvm TVM 注册表已满（MAX_TVMS={}）",
                 tvm::MAX_TVMS
             );
@@ -318,12 +319,15 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
 
     match build_tvm(id, &desc) {
         Ok(tvm) => {
-            let hgatp = tvm.hgatp();
-            let data_pages = tvm.data_pages();
-            let table_pages = tvm.table_pages();
-            let total_pages = tvm.total_pages();
+            #[cfg(feature = "verbose")]
+            let (hgatp, data_pages, table_pages, total_pages) = (
+                tvm.hgatp(),
+                tvm.data_pages(),
+                tvm.table_pages(),
+                tvm.total_pages(),
+            );
             tvm::commit(tvm);
-            crate::println!(
+            crate::vprintln!(
                 "COVH: promote_to_tvm 成功 → tvm_id={} hgatp={:#x} entry={:#x} exit_block={:#x} data={}页 table={}页 total={}页",
                 id.get(),
                 hgatp,
@@ -337,6 +341,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
         }
         Err(err) => {
             let reclaimed = pool::free_all_of(id);
+            let _ = reclaimed;
             tvm::abort_reserve(id);
             if pool::allocated_by(id) != 0 {
                 crate::println!(
@@ -345,7 +350,7 @@ fn promote_to_tvm(frame: &TrapFrame) -> (usize, usize) {
                 );
                 crate::halt();
             }
-            crate::println!(
+            crate::vprintln!(
                 "COVH: promote_to_tvm 失败（err={:#x}），已回滚释放 {} 页（id={}）",
                 err,
                 reclaimed,
@@ -450,6 +455,7 @@ fn copy_region_from_host(src_gpa: usize, dst_hpa: usize, size: usize) {
 fn destroy_tvm(raw_id: usize) -> (usize, usize) {
     match tvm::destroy(raw_id) {
         Ok(freed) => {
+            let _ = freed;
             if let Some(id) = TvmId::new(raw_id as u8) {
                 let left = pool::allocated_by(id);
                 if left != 0 {
@@ -461,7 +467,7 @@ fn destroy_tvm(raw_id: usize) -> (usize, usize) {
                     crate::halt();
                 }
             }
-            crate::println!(
+            crate::vprintln!(
                 "COVH: destroy_tvm 成功 → tvm_id={} 回收 {} 页（池当前已分配 {} 页）",
                 raw_id,
                 freed,
@@ -470,11 +476,11 @@ fn destroy_tvm(raw_id: usize) -> (usize, usize) {
             (SBI_SUCCESS, 0)
         }
         Err(TvmError::NotFound) => {
-            crate::println!("COVH: destroy_tvm 无效的 tvm_id={}", raw_id);
+            crate::vprintln!("COVH: destroy_tvm 无效的 tvm_id={}", raw_id);
             (SBI_ERR_INVALID_PARAM, 0)
         }
         Err(TvmError::Busy) => {
-            crate::println!("COVH: destroy_tvm 拒绝销毁运行中的 TVM（tvm_id={}）", raw_id);
+            crate::vprintln!("COVH: destroy_tvm 拒绝销毁运行中的 TVM（tvm_id={}）", raw_id);
             (SBI_ERR_INVALID_PARAM, 0)
         }
         Err(_) => (SBI_ERR_FAILED, 0),

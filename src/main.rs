@@ -43,29 +43,34 @@ pub extern "C" fn _secondary_main(hart_id: usize, fdt: usize, hooks: usize) {
 }
 
 fn primary_main(hart_id: usize, fdt: usize) {
-    crate::println!("\x1b[31mHART {}: AT Field init (primary)\x1b[0m", hart_id);
+    crate::vprintln!("\x1b[31mHART {}: AT Field init (primary)\x1b[0m", hart_id);
 
     hart::init(hart_id, hart::Role::Primary);
-    let (stack_low, stack_high) = hart::stack_bounds();
-    crate::println!(
-        "HART {}: tp 绑定 {}（栈 [{:#x}, {:#x})，共 {} KiB）",
-        hart_id,
-        if hart::tp_is_bound() {
-            "正确"
-        } else {
-            "错误（start.S 与 hart.rs 不一致）"
-        },
-        stack_low,
-        stack_high,
-        (stack_high - stack_low) / 1024
-    );
-    layout::report();
-    init::report(fdt);
+    if !hart::tp_is_bound() {
+        crate::println!("\x1b[31m!! HART {}: tp 绑定错误\x1b[0m", hart_id);
+        halt();
+    }
+    #[cfg(feature = "verbose")]
+    {
+        let (stack_low, stack_high) = hart::stack_bounds();
+        crate::println!(
+            "HART {}: tp 绑定 正确（栈 [{:#x}, {:#x})，共 {} KiB）",
+            hart_id,
+            stack_low,
+            stack_high,
+            (stack_high - stack_low) / 1024
+        );
+        layout::report();
+    }
+
+    init::verify(fdt);
 
     mem::init();
     pool::init();
+    #[cfg(feature = "verbose")]
     pool::report();
     mem::seal();
+    #[cfg(feature = "verbose")]
     mem::report();
 
     #[cfg(feature = "mem-smoke")]
@@ -74,40 +79,57 @@ fn primary_main(hart_id: usize, fdt: usize) {
         gstage::smoke_test();
     }
 
-    crate::println!("--- PMP: 装入前的配置（固件铺的） ---");
-    pmp::report();
+    #[cfg(feature = "verbose")]
+    {
+        crate::println!("--- PMP: 装入前的配置（固件铺的） ---");
+        pmp::report();
+    }
 
     pmp::install();
 
-    crate::println!("--- PMP: 装入后的配置 ---");
-    pmp::report();
+    #[cfg(feature = "verbose")]
+    {
+        crate::println!("--- PMP: 装入后的配置 ---");
+        pmp::report();
+    }
 
     #[cfg(feature = "oram-smoke")]
     oram::smoke_test();
 
     trap::take_over();
+
+    crate::println!(
+        "[AT-Field] ready: hart {}, conf [{:#x}, {:#x}), pool {} pages, Smepmp MML=1",
+        hart_id,
+        layout::conf_start(),
+        layout::conf_end(),
+        page_info::pool_pages()
+    );
 }
 
 fn secondary_main(hart_id: usize, fdt: usize) {
-    crate::println!(
+    let _ = fdt;
+    crate::vprintln!(
         "\x1b[33mHART {}: AT Field init (secondary), fdt {:#x}\x1b[0m",
         hart_id,
         fdt
     );
 
     hart::init(hart_id, hart::Role::Secondary);
-    let (stack_low, stack_high) = hart::stack_bounds();
-    crate::println!(
-        "HART {}: tp 绑定 {}（栈 [{:#x}, {:#x})）",
-        hart_id,
-        if hart::tp_is_bound() {
-            "正确"
-        } else {
-            "错误"
-        },
-        stack_low,
-        stack_high
-    );
+    if !hart::tp_is_bound() {
+        crate::println!("\x1b[31m!! HART {}: tp 绑定错误\x1b[0m", hart_id);
+        halt();
+    }
+    #[cfg(feature = "verbose")]
+    {
+        let (stack_low, stack_high) = hart::stack_bounds();
+        crate::println!(
+            "HART {}: tp 绑定 正确（栈 [{:#x}, {:#x})）",
+            hart_id,
+            stack_low,
+            stack_high
+        );
+    }
 
     pmp::install_on_hart(hart_id);
     trap::take_over();

@@ -35,6 +35,7 @@ impl Tracker {
         self.bitmap.len()
     }
 
+    #[cfg(any(feature = "verbose", feature = "mem-smoke"))]
     pub fn allocated(&self) -> usize {
         self.bitmap.count_allocated()
     }
@@ -254,6 +255,7 @@ pub fn allocated_by(owner: TvmId) -> usize {
     with(|tracker| tracker.allocated_by(owner)).unwrap_or(0)
 }
 
+#[cfg(any(feature = "verbose", feature = "mem-smoke"))]
 pub fn allocated() -> usize {
     with(|tracker| tracker.allocated()).unwrap_or(0)
 }
@@ -353,13 +355,14 @@ fn self_check(tracker: &Mutex<Tracker>) {
 
     drop(guard);
     if failures == 0 {
-        crate::println!("POOL: 台账自检 PASS（9 项）");
+        crate::vprintln!("POOL: 台账自检 PASS（9 项）");
     } else {
         crate::println!("\x1b[31m!! POOL: 台账自检失败（{} 项）\x1b[0m", failures);
         halt();
     }
 }
 
+#[cfg(feature = "verbose")]
 pub fn report() {
     let pages = page_info::pool_pages();
     crate::println!(

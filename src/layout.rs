@@ -71,6 +71,7 @@ pub fn oram_win_size() -> usize {
     32 * 1024 * 1024
 }
 
+#[cfg(feature = "verbose")]
 pub fn report() {
     crate::println!(
         "MEM: ① 镜像 [{:#x}, {:#x})  代码 RX 到 {:#x}",

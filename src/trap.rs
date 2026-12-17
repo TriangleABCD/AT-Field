@@ -14,6 +14,7 @@ const SBI_ERR_NOT_SUPPORTED: usize = usize::MAX - 1;
 
 const MSTATUS_MPP: usize = 0b11 << 11;
 const MSTATUS_MPV: usize = 1 << 39;
+#[cfg(feature = "verbose")]
 const MSTATUS_GVA: usize = 1 << 38;
 
 static FIRMWARE_MTVEC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -81,6 +82,7 @@ impl Source {
     }
 }
 
+#[cfg(feature = "verbose")]
 impl Semantics {
     fn name(self) -> &'static str {
         match self {
@@ -149,7 +151,7 @@ pub fn take_over() {
             halt();
         }
     }
-    crate::println!(
+    crate::vprintln!(
         "TRAP: hart {} 接管 mtvec = {:#x}、mscratch = {:#x}（frame {:#x} 字节）",
         hart_id,
         vector,
@@ -162,6 +164,7 @@ pub fn take_over() {
 
 // Clear medeleg[9,10] (M<->HS) so HS SBI and VS COVG ecalls always trap to M-mode.
 fn assert_trap_routing(hart_id: usize) {
+    let _ = hart_id;
     let medeleg: usize;
     let hedeleg: usize;
     // SAFETY: `medeleg`/`hedeleg` are writable M-mode CSRs (H extension verified in init).
@@ -180,7 +183,7 @@ fn assert_trap_routing(hart_id: usize) {
     unsafe {
         asm!("csrr {}, medeleg", out(reg) after, options(nomem, nostack));
     }
-    crate::println!(
+    crate::vprintln!(
         "TRAP: hart {} 断言 medeleg：{:#x} → {:#x}（9=SBI、10=ecall from VS 都归 M）；hedeleg {:#x}",
         hart_id,
         medeleg,
@@ -212,7 +215,7 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
     };
     let semantics = classify(source, interrupt, code, fault_addr, eid);
 
-    crate::println!(
+    crate::vprintln!(
         "TRAP: 来源 {}，mcause {}（{}{}），语义 {}，mepc {:#x}，mtval {:#x}{}",
         source.name(),
         code,
@@ -236,7 +239,7 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
         }
         Semantics::ConfidentialAccess => {
             if inject_into_supervisor(frame, code, frame.mtval, source) {
-                crate::println!(
+                crate::vprintln!(
                     "TRAP: 机密区访问按普通 fault 注入回 {}（拒绝计数 +1）",
                     if source == Source::User { "U" } else { "S" }
                 );
@@ -249,7 +252,7 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
             }
         }
         Semantics::CovhCall => {
-            crate::println!(
+            crate::vprintln!(
                 "TRAP: COVH 调用（FID {}，EID {:#x}）→ TSM",
                 frame.regs[16],
                 eid
@@ -257,7 +260,7 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
             crate::covh::handle(frame)
         }
         Semantics::CovgCall => {
-            crate::println!(
+            crate::vprintln!(
                 "TRAP: {} 的 EID {:#x} 已到 TSM，但 ABI 还没实现 → 返回 NOT_SUPPORTED",
                 semantics.name(),
                 eid
@@ -267,7 +270,7 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
             0
         }
         Semantics::SbiCall => {
-            crate::println!("TRAP: SBI 调用 EID {:#x} → 转发给固件", eid);
+            crate::vprintln!("TRAP: SBI 调用 EID {:#x} → 转发给固件", eid);
             forward(frame)
         }
         Semantics::Foreign => forward(frame),
@@ -319,7 +322,7 @@ fn forward(frame: &mut TrapFrame) -> usize {
     }
     frame.mepc = epc;
     frame.mstatus = status;
-    crate::println!("TRAP: 已交固件处理（epc 回到 {:#x}）", frame.mepc);
+    crate::vprintln!("TRAP: 已交固件处理（epc 回到 {:#x}）", frame.mepc);
     0
 }
 
@@ -402,6 +405,7 @@ fn dump(frame: &TrapFrame, source: Source) {
     );
 }
 
+#[cfg(feature = "verbose")]
 fn cause_name(code: usize, interrupt: bool) -> &'static str {
     if interrupt {
         return match code {

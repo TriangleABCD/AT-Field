@@ -53,6 +53,7 @@ pub fn capacity() -> usize {
     layout::tsm_data_end() - layout::heap_start()
 }
 
+#[cfg(feature = "verbose")]
 pub fn used() -> usize {
     CURSOR.load(Ordering::Acquire) - START.load(Ordering::Acquire)
 }
@@ -61,6 +62,7 @@ pub fn remaining() -> usize {
     layout::tsm_data_end() - CURSOR.load(Ordering::Acquire)
 }
 
+#[cfg(feature = "verbose")]
 pub fn report() {
     crate::println!(
         "MEM: 启动期堆 [{:#x}, {:#x})：已用 {} B / {} B（{} KiB 余量）{}",

@@ -49,6 +49,7 @@ pub struct Tvm {
     entry_gpa: usize,
     #[allow(dead_code)]
     exit_block: usize,
+    #[cfg_attr(not(feature = "verbose"), allow(dead_code))]
     data_pages: usize,
     #[allow(dead_code)]
     vcpu: VcpuState,
@@ -60,7 +61,8 @@ impl Tvm {
         gstage: GStageTable,
         entry_gpa: usize,
         exit_block: usize,
-        data_pages: usize,
+        #[cfg_attr(not(feature = "verbose"), allow(dead_code))]
+    data_pages: usize,
     ) -> Self {
         Self {
             id,
@@ -87,6 +89,7 @@ impl Tvm {
         &self.gstage
     }
 
+    #[allow(dead_code)]
     pub const fn hgatp(&self) -> usize {
         self.gstage.hgatp()
     }
@@ -101,14 +104,17 @@ impl Tvm {
         self.exit_block
     }
 
+    #[cfg(feature = "verbose")]
     pub const fn data_pages(&self) -> usize {
         self.data_pages
     }
 
+    #[cfg(feature = "verbose")]
     pub const fn table_pages(&self) -> usize {
         self.gstage.table_pages()
     }
 
+    #[cfg(feature = "verbose")]
     pub const fn total_pages(&self) -> usize {
         self.data_pages + self.gstage.table_pages()
     }

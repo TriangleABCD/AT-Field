@@ -60,6 +60,7 @@ pub fn at(hart_id: usize) -> *mut Hart {
     slot_state(hart_id) as *mut Hart
 }
 
+#[cfg(feature = "verbose")]
 pub fn current() -> *mut Hart {
     let tp: usize;
     // SAFETY: `tp` points to the current hart's `Hart` slot while running in AT Field.
@@ -92,6 +93,7 @@ pub fn trap_frame(hart_id: usize) -> *mut TrapFrame {
     unsafe { core::ptr::addr_of_mut!((*at(hart_id)).trap) }
 }
 
+#[cfg(feature = "verbose")]
 pub fn stack_bounds() -> (usize, usize) {
     // SAFETY: `current()` points to this hart's initialized `Hart` struct.
     unsafe {
