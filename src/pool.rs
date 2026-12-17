@@ -76,7 +76,7 @@ impl Tracker {
         &self.ledger[index]
     }
 
-    /// 分配 `count` 个**连续**页给 `owner`。
+    /// 分配 `count` 个**连续**页给 `owner`（4 KiB 页对齐）。
     ///
     /// 成功返回的页内容保证是零：池内存在镜像之外、上电内容不可信，所以账本初值是
     /// `Free(dirty)`，这里先清零再记账。失败返回 [`PageError`]，不停机。
@@ -86,16 +86,34 @@ impl Tracker {
         count: usize,
         kind: Kind,
     ) -> Result<PageRange, PageError> {
-        if count == 0 || count > self.pages() {
+        self.alloc_pages_aligned(owner, count, 1, kind)
+    }
+
+    /// 分配 `count` 个**连续**页给 `owner`，且起始**物理地址**按 `align_pages * 4 KiB` 对齐。
+    ///
+    /// `align_pages` 必须是 2 的幂（例如 Sv39x4 G-stage 根页表需要 `count = 4, align_pages = 4`，
+    /// 即 16 KiB 连续且 16 KiB 对齐）。
+    pub fn alloc_pages_aligned(
+        &mut self,
+        owner: TvmId,
+        count: usize,
+        align_pages: usize,
+        kind: Kind,
+    ) -> Result<PageRange, PageError> {
+        if count == 0 || count > self.pages() || !align_pages.is_power_of_two() {
             return Err(PageError::InvalidRequest);
         }
 
+        let base_pfn = page_info::pool_base() / page_info::PAGE_SIZE;
         // 先按提示找，找不到再从头扫一遍（提示只是加速，正确性靠位图）。
-        let start = match self.bitmap.find_contiguous_free(self.hint, count) {
+        let start = match self
+            .bitmap
+            .find_contiguous_free_aligned(self.hint, count, align_pages, base_pfn)
+        {
             Some(start) => start,
             None => self
                 .bitmap
-                .find_contiguous_free(0, count)
+                .find_contiguous_free_aligned(0, count, align_pages, base_pfn)
                 .ok_or(PageError::OutOfMemory)?,
         };
 
@@ -107,7 +125,11 @@ impl Tracker {
             self.ledger[index].assign(owner, kind)?;
             self.bitmap.mark_allocated(index);
         }
-        self.hint = start + count;
+        // 对齐分配可能跳过 hint 处的几个小空洞：仅当紧接 hint 分配或未要求高对齐时推进 hint，
+        // 避免后续普通 1 页分配白白跳过前端空闲页。
+        if align_pages == 1 || start == self.hint {
+            self.hint = start + count;
+        }
 
         Ok(PageRange {
             start,
@@ -273,6 +295,17 @@ pub fn with<R>(f: impl FnOnce(&mut Tracker) -> R) -> Option<R> {
 /// 分配连续页的全局入口（`PageError::NotReady` = 账本还没初始化）。
 pub fn alloc_pages(owner: TvmId, count: usize, kind: Kind) -> Result<PageRange, PageError> {
     with(|tracker| tracker.alloc_pages(owner, count, kind)).unwrap_or(Err(PageError::NotReady))
+}
+
+/// 分配按 `align_pages * 4 KiB` 物理对齐的连续页（供 Sv39x4 16 KiB 根页表等使用）。
+pub fn alloc_pages_aligned(
+    owner: TvmId,
+    count: usize,
+    align_pages: usize,
+    kind: Kind,
+) -> Result<PageRange, PageError> {
+    with(|tracker| tracker.alloc_pages_aligned(owner, count, align_pages, kind))
+        .unwrap_or(Err(PageError::NotReady))
 }
 
 /// 回收页的全局入口。
@@ -684,6 +717,45 @@ pub fn smoke_test() {
     verdict(
         allocated() == 0,
         "M4 结束后已分配计数归零",
+        &mut pass,
+        &mut fail,
+    );
+
+    // ---- 对齐分配自检（Sv39x4 根页表要求 16 KiB = 4 页物理对齐） ----
+    crate::println!("--- MEM-SMOKE: 物理对齐分配自检 ---");
+    let offset_page = alloc_pages(one, 1, Kind::Data);
+    let root_table = alloc_pages_aligned(one, 4, 4, Kind::Structure);
+    verdict(
+        matches!(&offset_page, Ok(r) if r.start == 0),
+        "先占第 0 页以制造非 16 KiB 对齐起点",
+        &mut pass,
+        &mut fail,
+    );
+    verdict(
+        matches!(&root_table, Ok(r) if r.pages == 4
+            && r.address().is_multiple_of(4 * page_info::PAGE_SIZE)
+            && r.start == 4),
+        "16 KiB 对齐分配 4 页（Sv39x4 根表，跳过页 1..3 落于页 4）",
+        &mut pass,
+        &mut fail,
+    );
+    let fill_gap = alloc_pages(one, 1, Kind::Data);
+    verdict(
+        matches!(&fill_gap, Ok(r) if r.start == 1),
+        "后续普通 1 页分配复用被跳过的前端空洞（页 1）",
+        &mut pass,
+        &mut fail,
+    );
+    verdict(
+        alloc_pages_aligned(one, 4, 0, Kind::Structure) == Err(PageError::InvalidRequest)
+            && alloc_pages_aligned(one, 4, 3, Kind::Structure) == Err(PageError::InvalidRequest),
+        "非法对齐参数（0 / 非 2 的幂 3）被拒绝",
+        &mut pass,
+        &mut fail,
+    );
+    verdict(
+        free_all_of(one) == 6 && allocated() == 0,
+        "对齐分配用例回收后池计数归零",
         &mut pass,
         &mut fail,
     );

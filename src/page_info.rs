@@ -401,29 +401,46 @@ impl<'a> Bitmap<'a> {
     }
 
     /// 从 `start` 开始找 `count` 个连续空闲页，返回首页号。
-    ///
-    /// 先按位逐页扫——清晰、不会错；等真的成为瓶颈再改成按字的前缀/后缀零计数。
-    /// （当前没有任何调用方，性能不是这一步的问题。）
     pub fn find_contiguous_free(&self, start: usize, count: usize) -> Option<usize> {
-        if count == 0 || count > self.bits {
+        self.find_contiguous_free_aligned(start, count, 1, 0)
+    }
+
+    /// 从 `start` 开始找 `count` 个连续空闲页，且满足 `(base_pfn + index) % align == 0`。
+    ///
+    /// `align` 必须是 2 的幂（以页为单位，例如 Sv39x4 G-stage 根页表要求 16 KiB = 4 页对齐）。
+    /// 传入 `base_pfn`（池起点的物理页帧号）可保证结果在**物理地址**上严格按 `align * 4 KiB` 对齐。
+    pub fn find_contiguous_free_aligned(
+        &self,
+        start: usize,
+        count: usize,
+        align: usize,
+        base_pfn: usize,
+    ) -> Option<usize> {
+        if count == 0 || count > self.bits || !align.is_power_of_two() {
             return None;
         }
         let last_start = self.bits - count;
-        let mut index = start;
-        while index <= last_start {
-            if self.is_allocated(index) {
-                index += 1;
-                continue;
+        let align_mask = align - 1;
+        let align_up = |idx: usize| -> Option<usize> {
+            let rem = base_pfn.wrapping_add(idx) & align_mask;
+            if rem == 0 {
+                Some(idx)
+            } else {
+                idx.checked_add(align - rem)
             }
-            // 从 index 起往后数连续空闲页。
-            let mut run = 1;
+        };
+
+        let mut index = align_up(start)?;
+        while index <= last_start {
+            let mut run = 0;
             while run < count && !self.is_allocated(index + run) {
                 run += 1;
             }
             if run == count {
                 return Some(index);
             }
-            index += run;
+            // index + run 已被占用，跨过它并向上对齐到下一个候选起点。
+            index = align_up(index + run + 1)?;
         }
         None
     }
