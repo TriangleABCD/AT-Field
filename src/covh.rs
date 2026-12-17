@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use core::arch::asm;
 use core::mem::{offset_of, size_of};
 use core::ops::Range;
 
 use crate::gstage::{self, GStageError, GStageTable, pte};
-use crate::hart::TrapFrame;
+use crate::hart::{self, HostContext, TrapFrame};
 use crate::page_info::{self, Kind, PAGE_SIZE, PageError, TvmId};
 use crate::pmp;
 use crate::pool;
-use crate::tvm::{self, Tvm, TvmError};
+use crate::tvm::{self, Tvm, TvmError, VcpuState};
 use crate::uart::QEMU_VIRT_UART0;
 
 pub const EXT_COVH: usize = 0x434f_5648;
+const EID_COVG: usize = 0x434f_5647;
 
 pub const SBI_SUCCESS: usize = 0;
 pub const SBI_ERR_FAILED: usize = (-1isize) as usize;
@@ -24,6 +26,17 @@ pub const SBI_ERR_OUT_OF_MEMORY: usize = (-16isize) as usize;
 const FID_GET_TSM_INFO: usize = 0;
 const FID_PROMOTE_TO_TVM: usize = 7;
 const FID_DESTROY_TVM: usize = 8;
+const FID_RUN_TVM_VCPU: usize = 15;
+
+const EXIT_KIND_ECALL: u64 = 1;
+const EXIT_KIND_FAULT: u64 = 2;
+const EXIT_KIND_INTERRUPT: u64 = 3;
+
+const MSTATUS_MPP_S: usize = 1 << 11;
+const MSTATUS_TW: usize = 1 << 21;
+const MSTATUS_UXL_SXL: usize = (0b11 << 32) | (0b11 << 34);
+const MSTATUS_MPV: usize = 1 << 39;
+const HSTATUS_VSXL: usize = 0b11 << 32;
 
 const TSM_STATE_READY: u32 = 2;
 const TSM_IMPL_ID: u32 = 0x4154_4631;
@@ -56,9 +69,20 @@ struct TvmDesc {
     regions: [RegionDesc; MAX_REGIONS],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExitBlock {
+    kind: u64,
+    scause: u64,
+    sepc: u64,
+    stval: u64,
+    gprs: [u64; 4],
+}
+
 const _: () = {
     assert!(size_of::<RegionDesc>() == 16);
     assert!(size_of::<TvmDesc>() == 104);
+    assert!(size_of::<ExitBlock>() == EXIT_BLOCK_SIZE);
     assert!(offset_of!(TvmDesc, magic) == 0);
     assert!(offset_of!(TvmDesc, version) == 4);
     assert!(offset_of!(TvmDesc, entry_gpa) == 8);
@@ -98,6 +122,15 @@ fn range_in_host_ram(addr: usize, len: usize, host_ram: &Range<usize>) -> bool {
 
 pub fn handle(frame: &mut TrapFrame) -> usize {
     let fid = frame.regs[16];
+    if fid == FID_RUN_TVM_VCPU {
+        if let Err(error) = run_tvm_vcpu(frame) {
+            frame.regs[10] = error;
+            frame.regs[11] = 0;
+            frame.mepc = frame.mepc.wrapping_add(4);
+        }
+        return 0;
+    }
+
     let (error, value) = match fid {
         FID_GET_TSM_INFO => get_tsm_info(frame.regs[10], frame.regs[11]),
         FID_PROMOTE_TO_TVM => promote_to_tvm(frame),
@@ -484,6 +517,277 @@ fn destroy_tvm(raw_id: usize) -> (usize, usize) {
             (SBI_ERR_INVALID_PARAM, 0)
         }
         Err(_) => (SBI_ERR_FAILED, 0),
+    }
+}
+
+fn run_tvm_vcpu(frame: &mut TrapFrame) -> Result<(), usize> {
+    let raw_id = frame.regs[10];
+    let vcpu_id = frame.regs[11];
+    if vcpu_id != 0 {
+        crate::vprintln!("COVH: run_tvm_vcpu 无效的 vcpu_id={}", vcpu_id);
+        return Err(SBI_ERR_INVALID_PARAM);
+    }
+    if hart::has_active_tvm() {
+        return Err(SBI_ERR_FAILED);
+    }
+
+    let hart_id = hart::current_id();
+    let target = match tvm::acquire_for_run(raw_id, hart_id) {
+        Ok(target) => target,
+        Err(TvmError::NotFound | TvmError::Busy) => {
+            crate::vprintln!("COVH: run_tvm_vcpu 无法进入 tvm_id={}", raw_id);
+            return Err(SBI_ERR_INVALID_PARAM);
+        }
+        Err(_) => return Err(SBI_ERR_FAILED),
+    };
+
+    let mut host_frame = *frame;
+    host_frame.mepc = frame.mepc.wrapping_add(4);
+
+    let (hgatp, hstatus, medeleg, mideleg, hedeleg, hideleg, hie, hvip) = read_host_csrs();
+    let ctx = HostContext {
+        tvm_id: target.id,
+        exit_block: target.exit_block,
+        frame: host_frame,
+        hgatp,
+        hstatus,
+        medeleg,
+        mideleg,
+        hedeleg,
+        hideleg,
+        hie,
+        hvip,
+    };
+    if !hart::begin_tvm_run(ctx) {
+        tvm::release_from_run(target.id, hart_id, target.vcpu);
+        return Err(SBI_ERR_FAILED);
+    }
+
+    // Clear all delegation/HS-interrupt CSRs so every VS trap lands in M-mode with pool closed.
+    write_delegation_csrs(0, 0, 0, 0, 0, 0);
+    write_vs_csrs(&target.vcpu);
+    write_hstatus(hstatus & HSTATUS_VSXL);
+    write_hgatp_and_fence(target.hgatp);
+
+    frame.regs = target.vcpu.regs;
+    frame.mepc = target.vcpu.sepc;
+    frame.mstatus =
+        (host_frame.mstatus & MSTATUS_UXL_SXL) | MSTATUS_MPP_S | MSTATUS_TW | MSTATUS_MPV;
+
+    crate::vprintln!(
+        "COVH: run_tvm_vcpu 进入 tvm_id={} sepc={:#x} hgatp={:#x}",
+        target.id.get(),
+        frame.mepc,
+        target.hgatp
+    );
+
+    pmp::open_pool_for_tvm();
+    Ok(())
+}
+
+pub fn handle_tvm_trap(frame: &mut TrapFrame) -> usize {
+    let cause = frame.mcause;
+    let interrupt = cause >> (usize::BITS - 1) != 0;
+    let code = cause & !(1 << (usize::BITS - 1));
+
+    if !interrupt && code == 10 && frame.regs[17] == EID_COVG {
+        crate::vprintln!(
+            "COVG: tvm 发起 FID {}（v0 未实现 → NOT_SUPPORTED）",
+            frame.regs[16]
+        );
+        frame.regs[10] = SBI_ERR_NOT_SUPPORTED;
+        frame.regs[11] = 0;
+        frame.mepc = frame.mepc.wrapping_add(4);
+        pmp::open_pool_for_tvm();
+        return 0;
+    }
+
+    let kind = if interrupt {
+        EXIT_KIND_INTERRUPT
+    } else if code == 10 {
+        EXIT_KIND_ECALL
+    } else {
+        EXIT_KIND_FAULT
+    };
+
+    let mut vcpu = read_vs_csrs();
+    vcpu.regs = frame.regs;
+    vcpu.regs[0] = 0;
+    vcpu.sepc = if kind == EXIT_KIND_ECALL {
+        frame.mepc.wrapping_add(4)
+    } else {
+        frame.mepc
+    };
+
+    // Zero VS CSRs before restoring host to avoid leaking guest state.
+    write_vs_csrs(&VcpuState::new(0));
+
+    let host = match hart::take_tvm_run() {
+        Some(host) => host,
+        None => crate::halt(),
+    };
+
+    write_hgatp_and_fence(host.hgatp);
+    write_hstatus(host.hstatus);
+    write_delegation_csrs(
+        host.medeleg,
+        host.mideleg,
+        host.hedeleg,
+        host.hideleg,
+        host.hie,
+        host.hvip,
+    );
+    // SAFETY: Updating host `scause` from M-mode to mirror the TVM exit cause per CoVE ABI.
+    unsafe { asm!("csrw scause, {}", in(reg) cause, options(nostack)) };
+
+    tvm::release_from_run(host.tvm_id, hart::current_id(), vcpu);
+
+    let stval = if !interrupt && matches!(code, 20 | 21 | 23) && frame.mtval == 0 {
+        let mtval2: usize;
+        // SAFETY: `mtval2` (0x34b) is readable in M-mode when H extension is present.
+        unsafe { asm!("csrr {}, 0x34b", out(reg) mtval2, options(nomem, nostack)) };
+        mtval2 << 2
+    } else {
+        frame.mtval
+    };
+
+    let gprs = if kind == EXIT_KIND_ECALL {
+        [
+            frame.regs[17] as u64,
+            frame.regs[16] as u64,
+            frame.regs[10] as u64,
+            frame.regs[11] as u64,
+        ]
+    } else {
+        [0u64; 4]
+    };
+
+    let block = ExitBlock {
+        kind,
+        scause: cause as u64,
+        sepc: frame.mepc as u64,
+        stval: stval as u64,
+        gprs,
+    };
+    write_exit_block(host.exit_block, &block);
+
+    crate::vprintln!(
+        "COVH: tvm_id={} 退出 → kind={} scause={:#x} sepc={:#x} stval={:#x}",
+        host.tvm_id.get(),
+        kind,
+        cause,
+        frame.mepc,
+        stval
+    );
+
+    *frame = host.frame;
+    frame.regs[10] = SBI_SUCCESS;
+    frame.regs[11] = kind as usize;
+    0
+}
+
+fn write_exit_block(addr: usize, block: &ExitBlock) {
+    let _guard = HostRamGuard::enter();
+    // SAFETY: `addr` was validated at promote time to be 8-byte aligned and 64 bytes within host RAM;
+    // `HostRamGuard` permits M-mode writes for this scope.
+    unsafe {
+        (addr as *mut ExitBlock).write_volatile(*block);
+    }
+}
+
+fn read_host_csrs() -> (usize, usize, usize, usize, usize, usize, usize, usize) {
+    let (hgatp, hstatus, medeleg, mideleg, hedeleg, hideleg, hie, hvip): (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    );
+    // SAFETY: Reading M/H-mode CSRs in M-mode (H extension verified in init).
+    unsafe {
+        asm!("csrr {}, hgatp", out(reg) hgatp, options(nomem, nostack));
+        asm!("csrr {}, hstatus", out(reg) hstatus, options(nomem, nostack));
+        asm!("csrr {}, medeleg", out(reg) medeleg, options(nomem, nostack));
+        asm!("csrr {}, mideleg", out(reg) mideleg, options(nomem, nostack));
+        asm!("csrr {}, hedeleg", out(reg) hedeleg, options(nomem, nostack));
+        asm!("csrr {}, hideleg", out(reg) hideleg, options(nomem, nostack));
+        asm!("csrr {}, hie", out(reg) hie, options(nomem, nostack));
+        asm!("csrr {}, hvip", out(reg) hvip, options(nomem, nostack));
+    }
+    (hgatp, hstatus, medeleg, mideleg, hedeleg, hideleg, hie, hvip)
+}
+
+fn write_delegation_csrs(
+    medeleg: usize,
+    mideleg: usize,
+    hedeleg: usize,
+    hideleg: usize,
+    hie: usize,
+    hvip: usize,
+) {
+    // SAFETY: Writing M/H-mode delegation and HS interrupt CSRs in M-mode (H extension verified).
+    unsafe {
+        asm!("csrw medeleg, {}", in(reg) medeleg, options(nostack));
+        asm!("csrw mideleg, {}", in(reg) mideleg, options(nostack));
+        asm!("csrw hedeleg, {}", in(reg) hedeleg, options(nostack));
+        asm!("csrw hideleg, {}", in(reg) hideleg, options(nostack));
+        asm!("csrw hie, {}", in(reg) hie, options(nostack));
+        asm!("csrw hvip, {}", in(reg) hvip, options(nostack));
+    }
+}
+
+fn write_hstatus(val: usize) {
+    // SAFETY: Writing `hstatus` in M-mode (H extension verified).
+    unsafe { asm!("csrw hstatus, {}", in(reg) val, options(nostack)) };
+}
+
+fn write_hgatp_and_fence(hgatp: usize) {
+    // SAFETY: Writing `hgatp` and flushing guest/VS TLBs in M-mode (H extension verified).
+    unsafe {
+        asm!(
+            "csrw hgatp, {}",
+            ".option push",
+            ".option arch, +h",
+            "hfence.gvma",
+            "hfence.vvma",
+            ".option pop",
+            "sfence.vma",
+            in(reg) hgatp,
+            options(nostack)
+        );
+    }
+}
+
+fn read_vs_csrs() -> VcpuState {
+    let mut vcpu = VcpuState::new(0);
+    // SAFETY: Reading VS-mode CSRs from M-mode (H extension verified).
+    unsafe {
+        asm!("csrr {}, vsstatus", out(reg) vcpu.vsstatus, options(nomem, nostack));
+        asm!("csrr {}, vsie", out(reg) vcpu.vsie, options(nomem, nostack));
+        asm!("csrr {}, vstvec", out(reg) vcpu.vstvec, options(nomem, nostack));
+        asm!("csrr {}, vsscratch", out(reg) vcpu.vsscratch, options(nomem, nostack));
+        asm!("csrr {}, vsepc", out(reg) vcpu.vsepc, options(nomem, nostack));
+        asm!("csrr {}, vscause", out(reg) vcpu.vscause, options(nomem, nostack));
+        asm!("csrr {}, vstval", out(reg) vcpu.vstval, options(nomem, nostack));
+        asm!("csrr {}, vsatp", out(reg) vcpu.vsatp, options(nomem, nostack));
+    }
+    vcpu
+}
+
+fn write_vs_csrs(vcpu: &VcpuState) {
+    // SAFETY: Writing VS-mode CSRs from M-mode (H extension verified).
+    unsafe {
+        asm!("csrw vsstatus, {}", in(reg) vcpu.vsstatus, options(nostack));
+        asm!("csrw vsie, {}", in(reg) vcpu.vsie, options(nostack));
+        asm!("csrw vstvec, {}", in(reg) vcpu.vstvec, options(nostack));
+        asm!("csrw vsscratch, {}", in(reg) vcpu.vsscratch, options(nostack));
+        asm!("csrw vsepc, {}", in(reg) vcpu.vsepc, options(nostack));
+        asm!("csrw vscause, {}", in(reg) vcpu.vscause, options(nostack));
+        asm!("csrw vstval, {}", in(reg) vcpu.vstval, options(nostack));
+        asm!("csrw vsatp, {}", in(reg) vcpu.vsatp, options(nostack));
     }
 }
 

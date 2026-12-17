@@ -11,11 +11,9 @@ pub const MAX_TVMS: usize = 15;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TvmState {
     Runnable,
-    #[allow(dead_code)]
     Running { hart_id: usize },
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct VcpuState {
     pub regs: [usize; 32],
@@ -23,6 +21,11 @@ pub struct VcpuState {
     pub vsatp: usize,
     pub vstvec: usize,
     pub vsstatus: usize,
+    pub vsie: usize,
+    pub vsscratch: usize,
+    pub vsepc: usize,
+    pub vscause: usize,
+    pub vstval: usize,
 }
 
 impl VcpuState {
@@ -36,8 +39,21 @@ impl VcpuState {
             vsatp: 0,
             vstvec: 0,
             vsstatus: 0,
+            vsie: 0,
+            vsscratch: 0,
+            vsepc: 0,
+            vscause: 0,
+            vstval: 0,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RunTarget {
+    pub id: TvmId,
+    pub hgatp: usize,
+    pub exit_block: usize,
+    pub vcpu: VcpuState,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,13 +61,9 @@ pub struct Tvm {
     id: TvmId,
     state: TvmState,
     gstage: GStageTable,
-    #[allow(dead_code)]
-    entry_gpa: usize,
-    #[allow(dead_code)]
     exit_block: usize,
     #[cfg_attr(not(feature = "verbose"), allow(dead_code))]
     data_pages: usize,
-    #[allow(dead_code)]
     vcpu: VcpuState,
 }
 
@@ -61,14 +73,12 @@ impl Tvm {
         gstage: GStageTable,
         entry_gpa: usize,
         exit_block: usize,
-        #[cfg_attr(not(feature = "verbose"), allow(dead_code))]
-    data_pages: usize,
+        data_pages: usize,
     ) -> Self {
         Self {
             id,
             state: TvmState::Runnable,
             gstage,
-            entry_gpa,
             exit_block,
             data_pages,
             vcpu: VcpuState::new(entry_gpa),
@@ -79,29 +89,8 @@ impl Tvm {
         self.id
     }
 
-    #[allow(dead_code)]
-    pub const fn state(&self) -> TvmState {
-        self.state
-    }
-
-    #[allow(dead_code)]
-    pub const fn gstage(&self) -> &GStageTable {
-        &self.gstage
-    }
-
-    #[allow(dead_code)]
     pub const fn hgatp(&self) -> usize {
         self.gstage.hgatp()
-    }
-
-    #[allow(dead_code)]
-    pub const fn entry_gpa(&self) -> usize {
-        self.entry_gpa
-    }
-
-    #[allow(dead_code)]
-    pub const fn exit_block(&self) -> usize {
-        self.exit_block
     }
 
     #[cfg(feature = "verbose")]
@@ -117,11 +106,6 @@ impl Tvm {
     #[cfg(feature = "verbose")]
     pub const fn total_pages(&self) -> usize {
         self.data_pages + self.gstage.table_pages()
-    }
-
-    #[allow(dead_code)]
-    pub const fn vcpu(&self) -> &VcpuState {
-        &self.vcpu
     }
 }
 
@@ -215,23 +199,51 @@ pub fn commit(tvm: Tvm) {
     }
 }
 
-#[allow(dead_code)]
-pub fn snapshot(raw_id: usize) -> Option<Tvm> {
-    let (idx, _) = Registry::slot_index(raw_id)?;
-    let reg = REGISTRY.lock();
+pub fn acquire_for_run(raw_id: usize, hart_id: usize) -> Result<RunTarget, TvmError> {
+    let (idx, _) = Registry::slot_index(raw_id).ok_or(TvmError::NotFound)?;
+    let mut reg = REGISTRY.lock();
     match reg.slots[idx] {
-        Slot::Active(tvm) => Some(tvm),
-        Slot::Empty | Slot::Reserved(_) => None,
+        Slot::Active(mut tvm) => match tvm.state {
+            TvmState::Runnable => {
+                tvm.state = TvmState::Running { hart_id };
+                let target = RunTarget {
+                    id: tvm.id,
+                    hgatp: tvm.hgatp(),
+                    exit_block: tvm.exit_block,
+                    vcpu: tvm.vcpu,
+                };
+                reg.slots[idx] = Slot::Active(tvm);
+                Ok(target)
+            }
+            TvmState::Running { .. } => Err(TvmError::Busy),
+        },
+        Slot::Empty | Slot::Reserved(_) => Err(TvmError::NotFound),
     }
 }
 
-#[allow(dead_code)]
-pub fn active_count() -> usize {
-    let reg = REGISTRY.lock();
-    reg.slots
-        .iter()
-        .filter(|slot| matches!(slot, Slot::Active(_)))
-        .count()
+pub fn release_from_run(id: TvmId, hart_id: usize, vcpu: VcpuState) {
+    let idx = (id.get() as usize) - 1;
+    if idx >= MAX_TVMS {
+        crate::halt();
+    }
+    let mut reg = REGISTRY.lock();
+    match reg.slots[idx] {
+        Slot::Active(mut tvm)
+            if tvm.id == id && tvm.state == TvmState::Running { hart_id } =>
+        {
+            tvm.vcpu = vcpu;
+            tvm.state = TvmState::Runnable;
+            reg.slots[idx] = Slot::Active(tvm);
+        }
+        _ => {
+            crate::println!(
+                "\x1b[31m!! TVM: release_from_run 状态损坏（id={} hart={}）\x1b[0m",
+                id.get(),
+                hart_id
+            );
+            crate::halt();
+        }
+    }
 }
 
 pub fn destroy(raw_id: usize) -> Result<usize, TvmError> {

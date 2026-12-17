@@ -301,7 +301,6 @@ const ORAM_WIN_SHIFT: usize = (9 - 8) * 8;
 const TVM_POOL_SHIFT: usize = (10 - 8) * 8;
 const TVM_SU_TOR_CFG: usize = smepmp::SU_ONLY_RWX | TOR_FIELD;
 
-#[allow(dead_code)]
 pub fn open_pool_for_tvm() {
     let cfg2 = read_csr!("0x3a2");
     let next = (cfg2 & !(0xff << TVM_POOL_SHIFT)) | (TVM_SU_TOR_CFG << TVM_POOL_SHIFT);

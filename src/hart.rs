@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::layout;
+use crate::page_info::TvmId;
 
 pub const HART_CAPACITY: usize = 8;
 pub const STACK_PER_HART: usize = 0x8000;
@@ -22,8 +23,10 @@ pub struct Hart {
     stack_low: usize,
     stack_high: usize,
     trap: TrapFrame,
+    host: Option<HostContext>,
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct TrapFrame {
     pub regs: [usize; 32],
@@ -32,6 +35,21 @@ pub struct TrapFrame {
     pub mtval: usize,
     pub mstatus: usize,
     pub depth: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct HostContext {
+    pub tvm_id: TvmId,
+    pub exit_block: usize,
+    pub frame: TrapFrame,
+    pub hgatp: usize,
+    pub hstatus: usize,
+    pub medeleg: usize,
+    pub mideleg: usize,
+    pub hedeleg: usize,
+    pub hideleg: usize,
+    pub hie: usize,
+    pub hvip: usize,
 }
 
 // Offsets hardcoded in trap.S.
@@ -60,7 +78,6 @@ pub fn at(hart_id: usize) -> *mut Hart {
     slot_state(hart_id) as *mut Hart
 }
 
-#[cfg(feature = "verbose")]
 pub fn current() -> *mut Hart {
     let tp: usize;
     // SAFETY: `tp` points to the current hart's `Hart` slot while running in AT Field.
@@ -85,7 +102,30 @@ pub fn init(hart_id: usize, role: Role) {
         (*hart).stack_low = low;
         (*hart).stack_high = low + STACK_PER_HART;
         core::ptr::write_bytes(core::ptr::addr_of_mut!((*hart).trap), 0, 1);
+        core::ptr::write(core::ptr::addr_of_mut!((*hart).host), None);
     }
+}
+
+pub fn has_active_tvm() -> bool {
+    // SAFETY: `current()` points exclusively to this hart's initialized `Hart` slot.
+    unsafe { (*current()).host.is_some() }
+}
+
+pub fn begin_tvm_run(ctx: HostContext) -> bool {
+    // SAFETY: `current()` points exclusively to this hart's initialized `Hart` slot.
+    unsafe {
+        let slot = &mut (*current()).host;
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(ctx);
+        true
+    }
+}
+
+pub fn take_tvm_run() -> Option<HostContext> {
+    // SAFETY: `current()` points exclusively to this hart's initialized `Hart` slot.
+    unsafe { (*current()).host.take() }
 }
 
 pub fn trap_frame(hart_id: usize) -> *mut TrapFrame {

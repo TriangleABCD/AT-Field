@@ -203,10 +203,14 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
     // Invariant I2: close TVM pool/ORAM PMP gates immediately on every M-mode trap entry.
     crate::pmp::close_pool_for_tvm();
 
+    let source = source(frame.mstatus);
+    if source != Source::Machine && hart::has_active_tvm() {
+        return crate::covh::handle_tvm_trap(frame);
+    }
+
     let cause = frame.mcause;
     let interrupt = cause >> (usize::BITS - 1) != 0;
     let code = cause & !(1 << (usize::BITS - 1));
-    let source = source(frame.mstatus);
     let eid = frame.regs[17];
     let fault_addr = if !interrupt && code == 1 && frame.mtval == 0 {
         frame.mepc
