@@ -260,9 +260,9 @@ pub fn report() {
     ];
 
     crate::println!(
-        "TVM-PMP: 注意：现在实装的是 entry 9/10 两条 OFF；两条都是 OFF，合并成一条（上界到 MAX）可省 1 条，"
+        "TVM-PMP: 注：实装链已按“G-stage 隔离 + PMP 整段开关”把 entry 9 划为 ORAM 窗口、entry 10 划为整段页池；"
     );
-    crate::println!("TVM-PMP:       这一步与 TVM 窗口一起改，M5 不动 pmp.rs。");
+    crate::println!("TVM-PMP:     以下为“按段划 PMP 窗口”路线下的理论条目预算参考（只算不写）。");
 
     print_plan("宿主在跑（无活动 TVM）", &[]);
     print_plan("一个 TVM，数据与页表连续", &one_segment);

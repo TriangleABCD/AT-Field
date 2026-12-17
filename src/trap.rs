@@ -285,6 +285,10 @@ fn assert_trap_routing(hart_id: usize) {
 /// `no_mangle` 是必须的（汇编按符号名 `call` 过来）。
 #[unsafe(no_mangle)]
 extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
+    // 不变量 I2：trap 进 M 的第一条动作立刻关回机密池与 ORAM 窗口，恢复 TSM 对页池的访问权。
+    // （普通 HS trap 时池本就处于关闭态，内部仅读一次 pmpcfg2 立即返回，零 sfence.vma 开销。）
+    crate::pmp::close_pool_for_tvm();
+
     let cause = frame.mcause;
     let interrupt = cause >> (usize::BITS - 1) != 0;
     let code = cause & !(1 << (usize::BITS - 1));

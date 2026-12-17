@@ -28,15 +28,17 @@
 //!    那就等于宿主也能写它的使能位。所以把它切成三段——
 //!    `[0, cfg)` 共享、`[cfg, cfg_end)` **M 独占**、`[cfg_end, 固件起点)` 共享。
 //!    条目 0 的 TOR 下界按规范取 0，所以它必须是真条目（不再当锚）。;
-//! 2. **6..10**：6 号从“宿主 RAM 到 RAM 顶”收窄到机密区起点，7/8 是 TSM 自己的
-//!    代码与数据，9/10 暂不开（页池靠“无匹配 + MMWP=0”对 M 开放、对 S/U 默认拒绝）。
+//! 2. **6..11**：6 号从“宿主 RAM 到 RAM 顶”收窄到机密区起点，7/8 是 TSM 自己的
+//!    代码与数据，9 是 32 MiB ORAM 窗口、10 是 TVM 页池、11 是 RAM 以上（三者平时
+//!    都是 `A=OFF`，靠“无匹配 + MMWP=0”对 M 开放、对 S/U 默认拒绝；运行 TVM 时按需
+//!    打开 10 号页池或 9 号 ORAM 窗口，trap 进 M 第一时间关回 `A=OFF`）。
 //!
 //! 顺序不能乱（`L=1` 一写就锁死，锁住的条目连 `pmpaddr` 都改不了）：
 //!
 //! ```text
-//! 1. 写 pmpaddr0/1 与 6..10   ← 此刻还没有 L=1 条目，随便改
-//! 2. 写 pmpcfg0                ← 一次让 0..8 生效，其中 1/3/4/5/7 变 L=1 并锁死
-//! 3. 写 pmpcfg2                ← 8 号也是 L=1
+//! 1. 写 pmpaddr0/1 与 6..11   ← 此刻还没有 L=1 条目，随便改
+//! 2. 写 pmpcfg0                ← 一次让 0..7 生效，其中 1/3/4/5/7 变 L=1 并锁死
+//! 3. 写 pmpcfg2                ← 8 号也是 L=1，9/10/11 为 OFF（L=0，运行期可拨动）
 //! ```
 
 use core::arch::asm;
@@ -98,18 +100,18 @@ pub(crate) const TOR_FIELD: usize = 0x08;
 /// "S/U 独占、M 拒绝"，固件自己立刻失去 `.text`/`.data`/MMIO。所以必须一次性
 /// 重写整条链。
 const ENCODINGS: [usize; 16] = [
-    /* 0  低端 MMIO 前段 [0, cfg)     */ smepmp::SHARED_RW | TOR_FIELD,
-    /* 1  ORAM 配置页（M 独占）       */ smepmp::M_ONLY_RW | TOR_FIELD,
+    /* 0  低端 MMIO 前段 [0, cfg)       */ smepmp::SHARED_RW | TOR_FIELD,
+    /* 1  ORAM 配置页（M 独占）         */ smepmp::M_ONLY_RW | TOR_FIELD,
     /* 2  低端 MMIO 后段 [cfg_end, 固件) */ smepmp::SHARED_RW | TOR_FIELD,
-    /* 3  固件 .text              */ smepmp::M_ONLY_RX | TOR_FIELD,
-    /* 4  固件 .rodata            */ smepmp::M_ONLY_R | TOR_FIELD,
-    /* 5  固件 .data/.bss/栈      */ smepmp::M_ONLY_RW | TOR_FIELD,
-    /* 6  宿主 RAM（含 DTB）      */ smepmp::SU_ONLY_RWX | TOR_FIELD,
-    /* 7  TSM 代码                */ smepmp::M_ONLY_RX | TOR_FIELD,
-    /* 8  TSM 数据                */ smepmp::M_ONLY_RW | TOR_FIELD,
-    /* 9  TVM 页池（v0 不开）     */ 0x00,
-    /* 10 RAM 以上（v0 不开）     */ 0x00,
-    0x00,
+    /* 3  固件 .text                    */ smepmp::M_ONLY_RX | TOR_FIELD,
+    /* 4  固件 .rodata                  */ smepmp::M_ONLY_R | TOR_FIELD,
+    /* 5  固件 .data/.bss/栈            */ smepmp::M_ONLY_RW | TOR_FIELD,
+    /* 6  宿主 RAM（含 DTB）            */ smepmp::SU_ONLY_RWX | TOR_FIELD,
+    /* 7  TSM 代码                      */ smepmp::M_ONLY_RX | TOR_FIELD,
+    /* 8  TSM 数据                      */ smepmp::M_ONLY_RW | TOR_FIELD,
+    /* 9  ORAM 窗口 32 MiB（默认关）    */ smepmp::OFF,
+    /* 10 TVM 机密页池（默认关）        */ smepmp::OFF,
+    /* 11 RAM 以上（默认关）            */ smepmp::OFF,
     0x00,
     0x00,
     0x00,
@@ -234,6 +236,11 @@ pub fn report() {
         read_csr!("0x3b8"),
         read_csr!("0x3b9"),
         read_csr!("0x3ba"),
+        read_csr!("0x3bb"),
+        read_csr!("0x3bc"),
+        read_csr!("0x3bd"),
+        read_csr!("0x3be"),
+        read_csr!("0x3bf"), // pmpaddr15
     ];
     for index in 0..16 {
         let entry = entry_at(index, cfg0, cfg2);
@@ -315,15 +322,18 @@ fn program_chain(verbose: bool) {
     // 1. 先置 RLB=1：允许改锁定条目，也给"MML=1 之后再写带 X 的 M-only 条目"留窗口。
     write_mseccfg(MSECCFG_RLB);
 
-    // 2. 写 0/1 与 6..10 的 pmpaddr（2..5 沿用固件铺好的，地址不需要我们知道）。
+    // 2. 写 0/1 与 6..11 的 pmpaddr（2..5 沿用固件铺好的，地址不需要我们知道）。
     //    0 号是 TOR 下界、1 号把低端 MMIO 切成两段，中间那段就是 ORAM 配置页。
+    //    9 号上界 = pool_start（精确包住 32 MiB ORAM 窗口，同时作为 10 号页池的 TOR 下界）；
+    //    10 号上界 = conf_end（精确包住 TVM 机密页池）。
     write_csr!("0x3b0", crate::layout::oram_cfg_start() >> 2); // 0: [0, cfg) 的上界
     write_csr!("0x3b1", crate::layout::oram_cfg_end() >> 2); // 1: 配置页的上界
     write_csr!("0x3b6", crate::layout::conf_start() >> 2); // 6: 宿主 RAM 止于机密区
     write_csr!("0x3b7", crate::layout::code_region_end() >> 2); // 7: TSM 代码区终点
     write_csr!("0x3b8", crate::layout::tsm_data_end() >> 2); // 8: TSM 数据区终点
-    write_csr!("0x3b9", crate::layout::conf_end() >> 2); // 9: 页池终点（也是 10 号的下界）
-    write_csr!("0x3ba", usize::MAX >> 2); // 10: 无上界
+    write_csr!("0x3b9", crate::layout::pool_start() >> 2); // 9: ORAM 窗口终点（= 页池起点）
+    write_csr!("0x3ba", crate::layout::conf_end() >> 2); // 10: TVM 页池终点
+    write_csr!("0x3bb", usize::MAX >> 2); // 11: RAM 以上无上界
 
     // 3. 一次写全 16 条配置：`MML=1` 会改变所有条目的解释，不能只改自己那几条。
     let cfg0 = pack(&ENCODINGS[0..8]);
@@ -399,9 +409,94 @@ pub fn close_host_ram() {
     unsafe { core::arch::asm!("sfence.vma", options(nostack)) };
 }
 
+/// entry 9（ORAM 窗口）与 entry 10（TVM 机密页池）在 `pmpcfg2` 里的字节位移。
+const ORAM_WIN_SHIFT: usize = (9 - 8) * 8;
+const TVM_POOL_SHIFT: usize = (10 - 8) * 8;
+const TVM_SU_TOR_CFG: usize = smepmp::SU_ONLY_RWX | TOR_FIELD;
+
+/// 对 S/U（即将运行的 TVM）打开整段机密页池（entry 10 → `SU_ONLY_RWX | TOR`）。
+///
+/// 隔离分工：多 TVM 之间的隔离由 TSM 独占的 G-stage 页表承担；PMP 只作为整段机密页池的
+/// 上下文门控，确保宿主机在 HS-mode 时永远无法触及机密池。entry 9（32 MiB ORAM 窗口）
+/// 保持关闭，避免未启用 ORAM 的 TVM 访问窗口。
+///
+/// # Safety / 不变量
+///
+/// Smepmp 真值表下 `SU_ONLY_RWX` 会同时拒绝 **M-mode** 访问页池：打开之后 TSM 不得再访问
+/// 页池内存，且 trap 进 M 的第一条动作必须调用 [`close_pool_for_tvm`]（不变式 I2）。
+#[allow(dead_code)]
+pub fn open_pool_for_tvm() {
+    let cfg2 = read_csr!("0x3a2");
+    let next = (cfg2 & !(0xff << TVM_POOL_SHIFT)) | (TVM_SU_TOR_CFG << TVM_POOL_SHIFT);
+    write_csr!("0x3a2", next);
+    // SAFETY: PMP 变更需同步地址翻译与检查流水线（RISC-V 特权规范 §3.7.2）。
+    unsafe { core::arch::asm!("sfence.vma", options(nostack)) };
+}
+
+/// 按需对运行中的 TVM 打开 32 MiB ORAM 保护窗口（entry 9 → `SU_ONLY_RWX | TOR`）。
+#[allow(dead_code)]
+pub fn open_oram_window_for_tvm() {
+    let cfg2 = read_csr!("0x3a2");
+    let next = (cfg2 & !(0xff << ORAM_WIN_SHIFT)) | (TVM_SU_TOR_CFG << ORAM_WIN_SHIFT);
+    write_csr!("0x3a2", next);
+    // SAFETY: 同上。
+    unsafe { core::arch::asm!("sfence.vma", options(nostack)) };
+}
+
+/// 关闭机密页池与 ORAM 窗口对 S/U 的访问（entry 9/10 → `A=OFF`），恢复 M-mode 访问权。
+///
+/// **幂等**：在 trap 入口无条件调用（不变式 I2）；若本来就处于关闭态（普通 HS trap），
+/// 跳过写 CSR 与 `sfence.vma`，零额外刷新开销。
+pub fn close_pool_for_tvm() {
+    let cfg2 = read_csr!("0x3a2");
+    let mask = (0xff << ORAM_WIN_SHIFT) | (0xff << TVM_POOL_SHIFT);
+    if cfg2 & mask != 0 {
+        write_csr!("0x3a2", cfg2 & !mask);
+        // SAFETY: 同上。
+        unsafe { core::arch::asm!("sfence.vma", options(nostack)) };
+    }
+}
+
+/// 机密页池或 ORAM 窗口当前是否对 S/U 打开（供不变量 I1/I2 自检）。
+pub fn is_pool_open_for_tvm() -> bool {
+    let cfg2 = read_csr!("0x3a2");
+    let mask = (0xff << ORAM_WIN_SHIFT) | (0xff << TVM_POOL_SHIFT);
+    cfg2 & mask != 0
+}
+
+/// 启动期验证：在 `MML=1, RLB=0` 锁死后，entry 10（页池）仍可动态开关，且不影响 entry 9（ORAM 窗口）。
+fn verify_pool_switch() {
+    let before = read_csr!("0x3a2");
+    if is_pool_open_for_tvm() {
+        crate::println!("\x1b[31m!! PMP: 初始状态池开关应当关闭（pmpcfg2={:#x}）\x1b[0m", before);
+        crate::halt();
+    }
+    open_pool_for_tvm();
+    let opened = read_csr!("0x3a2");
+    let entry9 = (opened >> ORAM_WIN_SHIFT) & 0xff;
+    let entry10 = (opened >> TVM_POOL_SHIFT) & 0xff;
+    close_pool_for_tvm();
+    let after = read_csr!("0x3a2");
+
+    if entry9 != smepmp::OFF || entry10 != TVM_SU_TOR_CFG || after != before {
+        crate::println!(
+            "\x1b[31m!! PMP: 池开关自检失败（entry9={:#x} entry10={:#x} before={:#x} after={:#x}）\x1b[0m",
+            entry9,
+            entry10,
+            before,
+            after
+        );
+        crate::halt();
+    }
+    crate::println!(
+        "PMP: 机密池开关自检 PASS（entry 9=ORAM 窗口、entry 10=TVM 页池可独立拨动并恢复）"
+    );
+}
+
 /// boot hart 的路径：打完整信息。
 pub fn install() {
     program_chain(true);
+    verify_pool_switch();
     crate::println!("PMP: Smepmp 已开启（MML=1、RLB=0）：L=1 从此是 M 独占");
 }
 
