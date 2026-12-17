@@ -16,6 +16,7 @@
 mod console;
 mod covh;
 mod fdt;
+mod gstage;
 mod hart;
 mod init;
 mod layout;
@@ -111,10 +112,13 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
     mem::seal();
     mem::report();
 
-    // 页池分配接口自检（调试镜像）：ATFIELD_FEATURES=mem-smoke ./run_cove/build.sh
+    // 页池分配接口与 G-stage 建树自检（调试镜像）：ATFIELD_FEATURES=mem-smoke ./run_cove/build.sh
     // 放在 seal 之后：页分配走的是池（位图 + 台账），与启动期堆无关，不受 seal 影响。
     #[cfg(feature = "mem-smoke")]
-    pool::smoke_test();
+    {
+        pool::smoke_test();
+        gstage::smoke_test();
+    }
 
     crate::println!("--- PMP: 装入前的配置（固件铺的） ---");
     pmp::report();
