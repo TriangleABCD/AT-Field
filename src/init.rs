@@ -133,7 +133,7 @@ fn decode_reg(
     count: &mut usize,
 ) -> Result<(), &'static str> {
     let cells = address_cells + size_cells;
-    if cells == 0 || cells > 4 || len % (cells * 4) != 0 {
+    if cells == 0 || address_cells > 2 || size_cells > 2 || len % (cells * 4) != 0 {
         return Err("reg 的长度与 #address-cells/#size-cells 不符");
     }
     for chunk in 0..len / (cells * 4) {
@@ -145,13 +145,11 @@ fn decode_reg(
         for i in 0..size_cells {
             size = (size << 32) | be32(base, off + (chunk * cells + address_cells + i) * 4) as u64;
         }
+        let end = start.checked_add(size).ok_or("reg 区间地址溢出")?;
         if *count >= out.len() {
             return Err("reg 条目超过本解析器的容量");
         }
-        out[*count] = Range {
-            start,
-            end: start.saturating_add(size),
-        };
+        out[*count] = Range { start, end };
         *count += 1;
     }
     Ok(())
@@ -278,6 +276,9 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                 depth -= 1;
             }
             FDT_PROP => {
+                if off + 8 > struct_end {
+                    return Err("属性头越界");
+                }
                 let len = be32(base, off) as usize;
                 let name_off = be32(base, off + 4) as usize;
                 let value_off = off + 8;
@@ -291,6 +292,9 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                 {
                     name_cursor += 1;
                 }
+                if name_cursor >= strings_end {
+                    return Err("属性名没有结束符");
+                }
                 let name = bytes(
                     base,
                     off_strings + name_off,
@@ -303,8 +307,18 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                             info.virtio = contains(bytes(base, value_off, len), b"riscv-virtio")
                         }
                         b"model" => info.model_len = len,
-                        b"#address-cells" => root_ac = be32(base, value_off) as usize,
-                        b"#size-cells" => root_sc = be32(base, value_off) as usize,
+                        b"#address-cells" => {
+                            if len != 4 {
+                                return Err("根 #address-cells 长度不为 4");
+                            }
+                            root_ac = be32(base, value_off) as usize;
+                        }
+                        b"#size-cells" => {
+                            if len != 4 {
+                                return Err("根 #size-cells 长度不为 4");
+                            }
+                            root_sc = be32(base, value_off) as usize;
+                        }
                         _ => {}
                     },
                     Node::Memory if name == b"reg" => {
@@ -319,8 +333,18 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                         )?;
                     }
                     Node::ReservedMemory => match name {
-                        b"#address-cells" => res_ac = be32(base, value_off) as usize,
-                        b"#size-cells" => res_sc = be32(base, value_off) as usize,
+                        b"#address-cells" => {
+                            if len != 4 {
+                                return Err("reserved-memory #address-cells 长度不为 4");
+                            }
+                            res_ac = be32(base, value_off) as usize;
+                        }
+                        b"#size-cells" => {
+                            if len != 4 {
+                                return Err("reserved-memory #size-cells 长度不为 4");
+                            }
+                            res_sc = be32(base, value_off) as usize;
+                        }
                         _ => {}
                     },
                     Node::ReservedChild => match name {
@@ -347,6 +371,9 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                         _ => {}
                     },
                     Node::Cpus if name == b"timebase-frequency" => {
+                        if len != 4 {
+                            return Err("timebase-frequency 长度不为 4");
+                        }
                         info.timebase = be32(base, value_off);
                     }
                     Node::Chosen => {
@@ -388,6 +415,17 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
 /// 机密区是否被某个 `/memory` 区间完整覆盖。
 fn covered(ranges: &[Range], count: usize, start: u64, end: u64) -> bool {
     (0..count).any(|index| ranges[index].start <= start && end <= ranges[index].end)
+}
+
+/// 机密区是否被某个带 `no-map` 属性的 `/reserved-memory` 区间完整覆盖。
+fn covered_no_map(
+    ranges: &[Range],
+    no_map: &[bool],
+    count: usize,
+    start: u64,
+    end: u64,
+) -> bool {
+    (0..count).any(|index| no_map[index] && ranges[index].start <= start && end <= ranges[index].end)
 }
 
 fn csr_misa() -> usize {
@@ -555,21 +593,30 @@ pub fn report(fdt: usize) {
                 );
             }
         }
-        None => crate::println!(
-            "FDT: 注意：/chosen 里没有 atfield,confidential-region（固件版本较旧？）"
-        ),
+        None => {
+            crate::println!(
+                "\x1b[31m!! FDT: /chosen 里缺少 atfield,confidential-region\x1b[0m"
+            );
+            failures += 1;
+        }
     }
 
-    // 警告（不停机）：机密区没有被 /reserved-memory 标走，宿主会以为那 4 GiB 可用。
-    // 隔离由 PMP 保证，但 FDT 这份"静态配置"将来要进度量，所以这件事必须可见。
-    if !covered(&info.reserved, info.reserved_count, conf_start, conf_end) {
+    // 机密区必须被带 `no-map` 的 /reserved-memory 覆盖，否则宿主会把那 4 GiB 当作普通 RAM。
+    if !covered_no_map(
+        &info.reserved,
+        &info.no_map,
+        info.reserved_count,
+        conf_start,
+        conf_end,
+    ) {
         crate::println!(
-            "\x1b[33mFDT: 警告：/reserved-memory 没有覆盖机密区——宿主从这份 FDT 里看不出那 4 GiB 不可用\x1b[0m"
+            "\x1b[31m!! FDT: /reserved-memory 没有带 no-map 覆盖机密区\x1b[0m"
         );
+        failures += 1;
     }
 
     if failures == 0 {
-        crate::println!("INIT: FDT 解析与能力校验 PASS（5 项）");
+        crate::println!("INIT: FDT 解析与能力校验 PASS");
     } else {
         crate::println!(
             "\x1b[31m!! INIT: FDT/能力校验失败（{} 项）\x1b[0m",
