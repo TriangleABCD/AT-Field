@@ -346,9 +346,19 @@ impl<'a> Bitmap<'a> {
         self.bits
     }
 
-    /// 是否全空闲（启动期写完账本后应当为真）。
+    /// 是否全空闲（启动期写完账本后应当为真；忽略 `mask_tail` 置位的无效尾位）。
     pub fn is_all_free(&self) -> bool {
-        self.words.iter().all(|word| *word == 0)
+        let full = self.bits / u64::BITS as usize;
+        let tail = self.bits % u64::BITS as usize;
+        if !self.words[..full].iter().all(|word| *word == 0) {
+            return false;
+        }
+        if tail == 0 {
+            true
+        } else {
+            let keep = (1u64 << tail) - 1;
+            self.words[full] & keep == 0
+        }
     }
 
     /// 第 `index` 页是否已分配。池外一律视为已分配。
@@ -375,12 +385,19 @@ impl<'a> Bitmap<'a> {
         self.words[index / u64::BITS as usize] &= !(1 << (index % u64::BITS as usize));
     }
 
-    /// 已分配的页数（popcount 之和）。
+    /// 已分配的页数（仅统计有效 `bits` 内的 popcount，排除 `mask_tail` 尾位）。
     pub fn count_allocated(&self) -> usize {
-        self.words
+        let full = self.bits / u64::BITS as usize;
+        let tail = self.bits % u64::BITS as usize;
+        let mut total: usize = self.words[..full]
             .iter()
             .map(|word| word.count_ones() as usize)
-            .sum()
+            .sum();
+        if tail != 0 {
+            let keep = (1u64 << tail) - 1;
+            total += (self.words[full] & keep).count_ones() as usize;
+        }
+        total
     }
 
     /// 从 `start` 开始找 `count` 个连续空闲页，返回首页号。

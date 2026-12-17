@@ -320,20 +320,24 @@ pub fn init() {
             None => oom("空闲位图", pages),
         };
 
+        let word_count = page_info::bitmap_words(pages);
         // SAFETY: `alloc_bytes` 从启动期堆里一次性切出对应字节数，游标只向前走，
         // 这两块区域此后不会再发给任何人，因此各自独占；对齐按 8 申请，
         // 满足 `PageInfo`（对齐 1）与 `u64`（对齐 8）的要求。
-        let ledger =
-            unsafe { core::slice::from_raw_parts_mut(ledger_addr as *mut PageInfo, pages) };
-        let words = unsafe {
-            core::slice::from_raw_parts_mut(bitmap_addr as *mut u64, page_info::bitmap_words(pages))
+        // 这段内存在镜像之外，上电内容不确定：先完成逐项写入与清零再构造切片，
+        // 台账一律记成 `Free(dirty)`、位图全零，避免依赖上电全零或读取未初始化内存。
+        let ledger = unsafe {
+            let ptr = ledger_addr as *mut PageInfo;
+            for index in 0..pages {
+                ptr.add(index).write(PageInfo::free_dirty());
+            }
+            core::slice::from_raw_parts_mut(ptr, pages)
         };
-
-        // 这段内存在镜像之外，上电内容不确定：**一律记成 Free(dirty)**，
-        // 于是第一次分配必然先清零（`alloc_pages` 里那一步）。
-        for info in ledger.iter_mut() {
-            *info = PageInfo::free_dirty();
-        }
+        let words = unsafe {
+            let ptr = bitmap_addr as *mut u64;
+            core::ptr::write_bytes(ptr, 0, word_count);
+            core::slice::from_raw_parts_mut(ptr, word_count)
+        };
 
         Mutex::new(Tracker {
             ledger,
