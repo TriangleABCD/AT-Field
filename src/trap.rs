@@ -161,24 +161,28 @@ fn classify(source: Source, interrupt: bool, code: usize, mtval: usize, eid: usi
         return Semantics::Foreign;
     }
     match code {
-        // ecall from S：EID 决定去 COVH 还是 SBI
+        // ecall from S：只有 COVH 归 TSM，其余按普通 SBI 转发给固件
+        // （禁止 HS 宿主从 S-mode 冒充 TVM 走 COVG 路径）。
         9 => match eid {
             crate::covh::EXT_COVH => Semantics::CovhCall,
-            EID_COVG => Semantics::CovgCall,
             _ => Semantics::SbiCall,
         },
-        // ecall from VS：COVE 的客户机调用
-        10 => Semantics::CovgCall,
-        // load/store access fault 且落在机密区：PMP 干了它该干的事
-        5 | 7 if in_confidential(mtval) => Semantics::ConfidentialAccess,
+        // ecall from VS：COVG 归 TSM，其余转发处理。
+        10 => match eid {
+            EID_COVG => Semantics::CovgCall,
+            _ => Semantics::Foreign,
+        },
+        // instruction/load/store access fault 且落在机密区或 ORAM 配置页：PMP 干了它该干的事
+        1 | 5 | 7 if in_protected_range(mtval) => Semantics::ConfidentialAccess,
         // 其余低特权级异常一律交固件：它要么模拟，要么按自己的 redirect 规则注入回去。
         // 不认识的 trap 由固件决定 = 与接管前行为一致，不让宿主比之前更差。
         _ => Semantics::Foreign,
     }
 }
 
-fn in_confidential(address: usize) -> bool {
+fn in_protected_range(address: usize) -> bool {
     (layout::conf_start()..layout::conf_end()).contains(&address)
+        || (layout::oram_cfg_start()..layout::oram_cfg_end()).contains(&address)
 }
 
 /// 接管本 hart 的 `mtvec` 与 `mscratch`（**不归还**，这是永久接管）。
@@ -286,7 +290,12 @@ extern "C" fn atfield_trap_dispatch(frame: &mut TrapFrame) -> usize {
     let code = cause & !(1 << (usize::BITS - 1));
     let source = source(frame.mstatus);
     let eid = frame.regs[17]; // a7
-    let semantics = classify(source, interrupt, code, frame.mtval, eid);
+    let fault_addr = if !interrupt && code == 1 && frame.mtval == 0 {
+        frame.mepc
+    } else {
+        frame.mtval
+    };
+    let semantics = classify(source, interrupt, code, fault_addr, eid);
 
     crate::println!(
         "TRAP: 来源 {}，mcause {}（{}{}），语义 {}，mepc {:#x}，mtval {:#x}{}",
@@ -415,25 +424,29 @@ fn inject_into_supervisor(
     if !source.is_lower() || source == Source::Vs {
         return false;
     }
-    // SAFETY: `scause`/`stval`/`sepc`/`stvec`/`sstatus` 都是 S 级 CSR，M 模式可读写；
+    // SAFETY: `scause`/`stval`/`sepc`/`stvec` 都是 S 级 CSR，M 模式可读写；
     // 这里是在为将要进入的 S 模式构造 trap 现场。
     unsafe {
         asm!("csrw scause, {}", in(reg) cause, options(nostack));
         asm!("csrw stval, {}", in(reg) tval, options(nostack));
         asm!("csrw sepc, {}", in(reg) frame.mepc, options(nostack));
 
-        let mut stvec: usize;
+        let stvec: usize;
         asm!("csrr {}, stvec", out(reg) stvec, options(nomem, nostack));
         frame.mepc = stvec & !0b11;
-
-        let mut sstatus: usize;
-        asm!("csrr {}, sstatus", out(reg) sstatus, options(nomem, nostack));
-        let sie = (sstatus >> 1) & 1;
-        sstatus &= !(1 << 1); // SIE = 0
-        sstatus = (sstatus & !(1 << 5)) | (sie << 5); // SPIE = 旧 SIE
-        sstatus = (sstatus & !(1 << 8)) | if source == Source::User { 0 } else { 1 << 8 }; // SPP
-        asm!("csrw sstatus, {}", in(reg) sstatus, options(nostack));
     }
+
+    // `sstatus` 是 `mstatus` 的影子视图，且 `trap.S` 在 `mret` 前会执行 `csrw mstatus, frame.mstatus`。
+    // 必须直接更新 `frame.mstatus`，否则写硬件 `sstatus` 会被随后覆盖；同时把 MPP 置为 S-mode
+    // 并清 MPV，确保 U-mode 触发机密区违例时也会以 S 特权级进入 `stvec`。
+    let mut mstatus = frame.mstatus;
+    let sie = (mstatus >> 1) & 1;
+    mstatus &= !(1 << 1); // SIE = 0
+    mstatus = (mstatus & !(1 << 5)) | (sie << 5); // SPIE = 旧 SIE
+    mstatus = (mstatus & !(1 << 8)) | if source == Source::User { 0 } else { 1 << 8 }; // SPP
+    mstatus = (mstatus & !MSTATUS_MPP) | (1 << 11); // MPP = S-mode
+    mstatus &= !MSTATUS_MPV; // MPV = 0
+    frame.mstatus = mstatus;
     true
 }
 
