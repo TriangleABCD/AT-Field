@@ -19,13 +19,13 @@ longinus_trap_vector:
     csrr a2, stval
     j    longinus_trap_report
 
-# VS-mode 的 trap 向量（vstvec）。进来说明 VS 里出了意外（或者在 VS 里装了向量却
-# 被别的东西截获），只为一件事：把 vscause/vsepc/vstval 打出来。
+# VS-mode 的 trap 向量（vstvec）。在 VS-mode（V=1）内部访问 scause/sepc/stval 会由
+# 硬件透明映射到 vscause/vsepc/vstval；直接读 vs* CSR 会触发非法虚拟指令异常。
 .section .text
 .align 4
 .global longinus_vs_trap
 longinus_vs_trap:
-    csrr a0, vscause
-    csrr a1, vsepc
-    csrr a2, vstval
+    csrr a0, scause
+    csrr a1, sepc
+    csrr a2, stval
     j    longinus_vs_trap_report

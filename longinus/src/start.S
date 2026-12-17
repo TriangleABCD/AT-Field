@@ -32,6 +32,7 @@ _start:
     bnez a0, .Lskip_bss
     la   t0, _bss_start
     la   t1, _bss_end
+    bgeu t0, t1, .Lskip_bss
 .Lbss_loop:
     sd   zero, 0(t0)
     addi t0, t0, 8

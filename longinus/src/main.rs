@@ -180,20 +180,26 @@ fn check_covh() {
     const EXT_COVH: usize = 0x434f_5648;
     /// FID 0。
     const FID_GET_TSM_INFO: usize = 0;
+    /// `SBI_ERR_INVALID_ADDRESS`（-5）。
+    const SBI_ERR_INVALID_ADDRESS: usize = usize::MAX - 4;
 
-    let mut info = [0u32; 12]; // 48 字节
+    #[repr(C, align(8))]
+    struct TsmInfoBuf([u32; 12]);
+
+    let mut buf = TsmInfoBuf([0u32; 12]); // 48 字节，显式 8 字节对齐
     let (error, value): (usize, usize);
-    // SAFETY: `info` 是本地可写缓冲，8 字节对齐；只发一条 ecall。
+    // SAFETY: `buf` 是本地可写缓冲，显式 8 字节对齐；只发一条 ecall。
     unsafe {
         core::arch::asm!(
             "ecall",
-            inlateout("a0") info.as_mut_ptr() as usize => error,
+            inlateout("a0") buf.0.as_mut_ptr() as usize => error,
             inlateout("a1") 48usize => value,
             in("a6") FID_GET_TSM_INFO,
             in("a7") EXT_COVH,
             options(nostack)
         );
     }
+    let info = &buf.0;
     let caps = (info[4] as u64) | ((info[5] as u64) << 32);
     let max_vcpus = (info[8] as u64) | ((info[9] as u64) << 32);
     crate::println!(
@@ -209,7 +215,26 @@ fn check_covh() {
         crate::println!("[longinus] FAIL 3：get_tsm_info 的返回不符合 ABI 草案");
         halt();
     }
-    crate::println!("[longinus] PASS 3：COVH get_tsm_info 返回 48 字节，state=2 caps=1");
+    // 负例：把缓冲区指向 M-mode 固件区（0x8000_0000），必须被 TSM 拒绝（防困惑代理）。
+    let bad_err: usize;
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            inlateout("a0") 0x8000_0000usize => bad_err,
+            in("a1") 48usize,
+            in("a6") FID_GET_TSM_INFO,
+            in("a7") EXT_COVH,
+            options(nostack)
+        );
+    }
+    if bad_err != SBI_ERR_INVALID_ADDRESS {
+        crate::println!(
+            "[longinus] FAIL 3b：指向固件区的 get_tsm_info 应返回 INVALID_ADDRESS，实际 {:#x}",
+            bad_err
+        );
+        halt();
+    }
+    crate::println!("[longinus] PASS 3：COVH get_tsm_info 返回 48 字节且拒绝固件区缓冲");
 }
 
 /// 装 `stvec`（direct 模式，基地址 4 字节对齐）。
