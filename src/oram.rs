@@ -1,20 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! ORAM 单元的寄存器访问与冒烟自检。
-//!
-//! 设备在 QEMU `virt` 的 `0x0302_0000`（一页 MMIO），受保护窗口由设备自己叠加在
-//! RAM 最高 32 MiB。寄存器语义见 `docs/oram-interface-design.md`。
-//!
-//! 冒烟自检只在 `oram-smoke` feature 下编译：测试代码不进被测镜像（TCB / 度量）。
-//!
-//! 这里只做**最小验证**：身份寄存器、几何、数据通路、跨块不串、放大倍数。
-//! "同 seed 两次轨迹一致"这类需要跨进程比较的检查由宿主脚本做。
-
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::layout;
 
-// 配置寄存器偏移（32 位），与 hw/misc/atfield-oram.c 保持一致。
 const MAGIC: usize = 0x000;
 const VERSION: usize = 0x004;
 const WIN_BASE: usize = 0x010;
@@ -32,28 +21,26 @@ const VERSION_VALUE: u32 = 1;
 
 #[cfg(feature = "oram-smoke")]
 fn cfg_write(offset: usize, value: u32) {
-    // SAFETY: 配置页是一页 MMIO；偏移由本模块的常量给出。
+    // SAFETY: `oram_cfg_start() + offset` points to a 32-bit aligned ORAM MMIO register.
     unsafe { write_volatile((layout::oram_cfg_start() + offset) as *mut u32, value) }
 }
 
 fn cfg_read(offset: usize) -> u32 {
-    // SAFETY: 配置页是一页 MMIO，偏移由本模块的常量给出；volatile 防止被优化掉。
+    // SAFETY: `oram_cfg_start() + offset` points to a 32-bit aligned ORAM MMIO register.
     unsafe { read_volatile((layout::oram_cfg_start() + offset) as *const u32) }
 }
 
-/// 读窗口内某偏移的 32 位字。M 态对页池无匹配条目（MMWP=0）→ 允许。
 fn win_read32(offset: usize) -> u32 {
-    // SAFETY: 偏移由调用方限制在窗口内；窗口是设备接管的物理区间。
+    // SAFETY: Caller bounds `offset` within the 32 MiB ORAM window (M-mode accessible via MMWP=0).
     unsafe { read_volatile((layout::oram_win_start() + offset) as *const u32) }
 }
 
 #[cfg(feature = "oram-smoke")]
 fn win_write32(offset: usize, value: u32) {
-    // SAFETY: 同上。
+    // SAFETY: Caller bounds `offset` within the 32 MiB ORAM window (M-mode accessible via MMWP=0).
     unsafe { write_volatile((layout::oram_win_start() + offset) as *mut u32, value) }
 }
 
-/// 冒烟自检：任何一项失败就打印原因并停机（与项目"失败即停机"的约定一致）。
 #[cfg(feature = "oram-smoke")]
 pub fn smoke_test() {
     let mut failed = 0usize;
@@ -95,7 +82,6 @@ pub fn smoke_test() {
         crate::halt();
     }
 
-    // 状态机：auto-enable 启动后应当是 ACTIVE；绕一圈 CONFIGURED 再回来。
     let state = cfg_read(STATE);
     check!("初始状态 ACTIVE（auto-enable）", state == 2, state);
     cfg_write(ENABLE, 0);
@@ -114,7 +100,6 @@ pub fn smoke_test() {
         base + size
     );
 
-    // 数据通路：写块 0、写块 5，互不干扰；再写块 5 的最后一个字。
     let block5 = 5 * block_size;
     win_write32(0, 0x1122_3344);
     check!("写块 0 后读回", win_read32(0) == 0x1122_3344, win_read32(0));
@@ -143,7 +128,6 @@ pub fn smoke_test() {
         win_read32(0)
     );
 
-    // 放大倍数：同样 3 次逻辑访问，path 模式应显著放大，其它模式 1:1。
     let accesses_before = cfg_read(STAT_ACCESS);
     let stores_before = cfg_read(STAT_STORE);
     let _ = win_read32(0);

@@ -1,21 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! FDT 解析与能力校验（第 2 步）。
-//!
-//! 目标：把"硬编码的地址布局"和"设备树说的世界"对上账，并把 M/A/C 这类能力
-//! 在位（`misa`）检查一遍。解析只读、只打印；对不上就停机（`paper-project-scope`
-//! 定位：不做降级）。
-//!
-//! # 为什么不信任 `totalsize`
-//!
-//! 实测（2026-12-04，`-m 8G`，RustSBI 交接的那份）：头里 `totalsize = 524288`，
-//! 但 `off_dt_struct + size_dt_struct = 4680`、`off_dt_strings + size_dt_strings = 5225`——
-//! 524288 恰好是 RustSBI `FDT_HANDOFF` 的**缓冲区容量**。若按 `totalsize` 定界，
-//! 会把缓冲区尾部几百 KiB 的垃圾当设备树读。
-//!
-//! 所以：**只认 FDT v17 的 `size_dt_struct` / `size_dt_strings`**，版本低于 17 直接拒绝
-//! （那种 FDT 没有长度字段，只能靠 `FDT_END` 扫，风险不值得为 v0 承担）。
-
 use core::arch::asm;
 
 use crate::{halt, layout};
@@ -27,15 +11,13 @@ const FDT_PROP: u32 = 3;
 const FDT_NOP: u32 = 4;
 const FDT_END: u32 = 9;
 
-/// 交接区容量（RustSBI `FDT_HANDOFF` 的 512 KiB）。**硬上限**：任何偏移越过它都算坏数据。
+// Hard upper bound matching RustSBI's 512 KiB FDT handoff region.
 const FDT_MAX_LEN: usize = 512 * 1024;
 
-/// 最多记几段 `/memory`、几段 `/reserved-memory`。
 const MAX_MEMORY: usize = 4;
 const MAX_RESERVED: usize = 8;
 const MAX_DEPTH: usize = 8;
 
-/// 一个物理区间（半开）。
 #[derive(Clone, Copy)]
 pub struct Range {
     pub start: u64,
@@ -44,16 +26,11 @@ pub struct Range {
 
 const EMPTY_RANGE: Range = Range { start: 0, end: 0 };
 
-/// 解析结果。全部是定长数组，不依赖堆（`mem::init` 之前就要能跑）。
 pub struct Info {
-    /// 头里声称的总长（只用于打印，不用于定界）。
     pub claimed_totalsize: u32,
-    /// 结构块范围 `[start, end)`。
     pub struct_range: (usize, usize),
-    /// 字符串块范围。
     pub strings_range: (usize, usize),
     pub version: u32,
-    /// 根 `compatible` 里是否含 `riscv-virtio`。
     pub virtio: bool,
     pub model_len: usize,
     pub memory: [Range; MAX_MEMORY],
@@ -65,11 +42,9 @@ pub struct Info {
     pub reserved_count: usize,
     pub has_chosen: bool,
     pub has_stdout: bool,
-    /// `/chosen/atfield,confidential-region`（固件告诉"这块归 TSM"）。
     pub conf_region: Option<Range>,
 }
 
-/// 当前节点在设备树里的角色（只区分我们关心的几种）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Node {
     Root,
@@ -85,16 +60,14 @@ enum Node {
 fn be32(base: usize, off: usize) -> u32 {
     let mut bytes = [0u8; 4];
     for (index, byte) in bytes.iter_mut().enumerate() {
-        // SAFETY: 调用方保证 `off + 4` 在已校验的边界内；FDT 在 RAM 里，
-        // volatile 只是为了避免把这块"外部写入"的内容当常量优化掉。
+        // SAFETY: Caller validates `off + 4` stays within the FDT region.
         *byte = unsafe { core::ptr::read_volatile((base + off + index) as *const u8) };
     }
     u32::from_be_bytes(bytes)
 }
 
-/// 取一段字节（不复制）。调用方保证边界。
 fn bytes(base: usize, off: usize, len: usize) -> &'static [u8] {
-    // SAFETY: 边界由调用方按 `struct_end` / `strings_end` 校验；FDT 缓冲在整个启动期有效。
+    // SAFETY: Caller validates `[off, off + len)` stays within the FDT buffer.
     unsafe { core::slice::from_raw_parts((base + off) as *const u8, len) }
 }
 
@@ -110,9 +83,9 @@ fn align4(value: usize) -> usize {
     (value + 3) & !3
 }
 
-/// 读 `name\0`，返回（名字偏移，长度，下一个 4 字节对齐位置）。
 fn node_name(base: usize, off: usize, limit: usize) -> Result<(usize, usize, usize), &'static str> {
     let mut cursor = off;
+    // SAFETY: `cursor < limit` stays within the validated FDT struct block.
     while cursor < limit && unsafe { core::ptr::read_volatile((base + cursor) as *const u8) } != 0 {
         cursor += 1;
     }
@@ -122,7 +95,6 @@ fn node_name(base: usize, off: usize, limit: usize) -> Result<(usize, usize, usi
     Ok((off, cursor - off, align4(cursor + 1)))
 }
 
-/// 把 `reg` 解成若干区间。
 fn decode_reg(
     base: usize,
     off: usize,
@@ -155,7 +127,6 @@ fn decode_reg(
     Ok(())
 }
 
-/// 解析头部与整棵树。只读，不做任何分配。
 pub fn parse(base: usize) -> Result<Info, &'static str> {
     if base == 0 {
         return Err("没有拿到 FDT（a2 = 0）");
@@ -164,6 +135,7 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
         return Err("FDT 魔数不对");
     }
 
+    // Use FDT v17 size_dt_struct/size_dt_strings rather than totalsize (handoff buffer capacity).
     let claimed_totalsize = be32(base, 4);
     let off_struct = be32(base, 8) as usize;
     let off_strings = be32(base, 12) as usize;
@@ -188,8 +160,6 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
     if struct_end > FDT_MAX_LEN || strings_end > FDT_MAX_LEN {
         return Err("FDT 越出 512 KiB 交接区");
     }
-    // 规范要求 memory reservation block 8 字节对齐（QEMU 给的是 off_rsvmap = 40，
-    // 加上 2 MiB 对齐的基址正好 8 对齐；要求 16 会误杀）。
     if (base + off_rsvmap) % 8 != 0 {
         return Err("memory reservation block 没有 8 字节对齐");
     }
@@ -213,7 +183,6 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
         conf_region: None,
     };
 
-    // 根与 /reserved-memory 的 cells 数，默认按 2/2（QEMU virt 就是 2/2）。
     let (mut root_ac, mut root_sc) = (2usize, 2usize);
     let (mut res_ac, mut res_sc) = (2usize, 2usize);
 
@@ -222,7 +191,6 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
     let mut depth = 0usize;
     let mut off = off_struct;
     let mut ended = false;
-    // 当前 /reserved-memory 子节点的区间起点与 no-map 状态
     let mut child_start = 0usize;
     let mut child_no_map = false;
 
@@ -239,7 +207,6 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                 }
                 let name = bytes(base, name_off, name_len);
                 let parent = kinds[depth - 1];
-                // `depth == 1` 的那个 BEGIN_NODE 就是根节点本身（名字是空串）。
                 let kind = if depth == 1 && name.is_empty() {
                     Node::Root
                 } else {
@@ -267,8 +234,6 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                     return Err("END_NODE 多于 BEGIN_NODE");
                 }
                 if kinds[depth] == Node::ReservedChild && !child_no_map {
-                    // 没标 no-map 的保留区是给设备用的（例如 shared-dma-pool），
-                    // 不算"从宿主手里拿走"，这里把标记落定。
                     for index in child_start..info.reserved_count {
                         info.no_map[index] = false;
                     }
@@ -287,6 +252,7 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
                     return Err("属性越界");
                 }
                 let mut name_cursor = off_strings + name_off;
+                // SAFETY: `name_cursor < strings_end` stays within the validated strings block.
                 while name_cursor < strings_end
                     && unsafe { core::ptr::read_volatile((base + name_cursor) as *const u8) } != 0
                 {
@@ -412,12 +378,10 @@ pub fn parse(base: usize) -> Result<Info, &'static str> {
     Ok(info)
 }
 
-/// 机密区是否被某个 `/memory` 区间完整覆盖。
 fn covered(ranges: &[Range], count: usize, start: u64, end: u64) -> bool {
     (0..count).any(|index| ranges[index].start <= start && end <= ranges[index].end)
 }
 
-/// 机密区是否被某个带 `no-map` 属性的 `/reserved-memory` 区间完整覆盖。
 fn covered_no_map(
     ranges: &[Range],
     no_map: &[bool],
@@ -430,17 +394,16 @@ fn covered_no_map(
 
 fn csr_misa() -> usize {
     let value: usize;
-    // SAFETY: `misa` 是 M 模式只读 CSR，读它没有副作用。
+    // SAFETY: `misa` is a read-only M-mode CSR.
     unsafe { asm!("csrr {}, 0x301", out(reg) value, options(nomem, nostack)) };
     value
 }
 
-const MISA_A: usize = 1 << 0; // 原子指令（spin 的自旋锁靠它）
-const MISA_C: usize = 1 << 2; // 压缩指令（我们的镜像按 rv64gc 编）
-const MISA_H: usize = 1 << 7; // 虚拟化（TVM 是 VS-mode，trap 分类靠 MPV）
-const MISA_M: usize = 1 << 12; // 乘除法（多处用到）
+const MISA_A: usize = 1 << 0;
+const MISA_C: usize = 1 << 2;
+const MISA_H: usize = 1 << 7;
+const MISA_M: usize = 1 << 12;
 
-/// 解析 + 校验 + 打印。任何一条对不上就停机。
 pub fn report(fdt: usize) {
     let info = match parse(fdt) {
         Ok(info) => info,
@@ -503,14 +466,13 @@ pub fn report(fdt: usize) {
         info.has_stdout
     );
 
-    // 能力位
     let misa = csr_misa();
     let has_m = misa & MISA_M != 0;
     let has_a = misa & MISA_A != 0;
     let has_c = misa & MISA_C != 0;
     let has_h = misa & MISA_H != 0;
     let mhartid: usize;
-    // SAFETY: `mhartid` 是 M 模式只读 CSR。
+    // SAFETY: `mhartid` is a read-only M-mode CSR.
     unsafe { asm!("csrr {}, 0xf14", out(reg) mhartid, options(nomem, nostack)) };
     crate::println!(
         "CAP: misa = {:#x}（M {} / A {} / C {} / H {}），mhartid {}",
@@ -522,7 +484,6 @@ pub fn report(fdt: usize) {
         mhartid
     );
 
-    // 校验
     let mut failures = 0usize;
     if !info.virtio {
         crate::println!("\x1b[31m!! FDT: 根 compatible 不含 riscv-virtio（跑错平台？）\x1b[0m");
@@ -548,14 +509,11 @@ pub fn report(fdt: usize) {
         crate::println!("\x1b[31m!! CAP: 缺少必需的扩展（M/A/C）\x1b[0m");
         failures += 1;
     }
-    // H 从"可选的观察项"变成硬依赖：TVM 是 VS-mode，来源分类靠 `mstatus.MPV`，
-    // 没有 H 就既没有 VS，也谈不上 `ecall from VS` 这条 COVG 路径。
     if !has_h {
         crate::println!("\x1b[31m!! CAP: 缺少 H 扩展（TVM 在 VS-mode，必须有）\x1b[0m");
         failures += 1;
     }
 
-    // 机密区必须落在 /memory 里（否则 linker 常量与设备树说的不是同一个世界）
     let conf_start = layout::conf_start() as u64;
     let conf_end = layout::conf_end() as u64;
     if !covered(&info.memory, info.memory_count, conf_start, conf_end) {
@@ -573,7 +531,6 @@ pub fn report(fdt: usize) {
         );
     }
 
-    // 固件在 /chosen 里给出的"这块归 TSM"：必须与 linker.ld 一致。
     match info.conf_region {
         Some(range) => {
             if range.start != conf_start || range.end != conf_end {
@@ -601,7 +558,6 @@ pub fn report(fdt: usize) {
         }
     }
 
-    // 机密区必须被带 `no-map` 的 /reserved-memory 覆盖，否则宿主会把那 4 GiB 当作普通 RAM。
     if !covered_no_map(
         &info.reserved,
         &info.no_map,
