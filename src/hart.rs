@@ -79,8 +79,10 @@ pub struct TrapFrame {
     pub depth: usize,
 }
 
-// `trap.S` 里的偏移是常量，改结构必须两边一起改——在这里绑架。
+// `trap.S` 里的偏移是常量，改结构必须两边一起改——在这里绑死。
 const _: () = {
+    assert!(core::mem::offset_of!(Hart, trap) == 72);
+    assert!(core::mem::size_of::<Hart>() <= 0x1000);
     assert!(core::mem::offset_of!(TrapFrame, mepc) == 256);
     assert!(core::mem::offset_of!(TrapFrame, mcause) == 264);
     assert!(core::mem::offset_of!(TrapFrame, mtval) == 272);

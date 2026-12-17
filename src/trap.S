@@ -15,6 +15,8 @@
 #
 # 注：本文件由 global_asm!(include_str!(...)) 引入，不经 C 预处理器，注释用 `#`。
 
+.equ HART_TRAP_OFFSET, 72       # offset_of!(Hart, trap)，hart.rs 有 const assert 绑死
+
 .section .text
 .align 4                       # mtvec.MODE=0（direct）要求 BASE 4 字节对齐
 .global atfield_trap_vector
@@ -70,11 +72,20 @@ atfield_trap_vector:
     li   t0, 1
     sd   t0, 288(sp)
 
+    # 切回 AT Field 本 hart 的栈顶（slot_state = frame - HART_TRAP_OFFSET，4 KiB 对齐）
+    # 以及 tp / gp；直接拿 frame 当 sp 会向下踩坏 Hart 头部且破坏 16 字节栈对齐。
     mv   a0, sp
+    addi sp, sp, -HART_TRAP_OFFSET
+    mv   tp, sp
+    .option push
+    .option norelax
+    la   gp, __global_pointer$
+    .option pop
     call atfield_trap_dispatch # -> 0 = 恢复并 mret，1 = 停机
     li   t0, 1
     beq  a0, t0, .Ltrap_halt
 
+    csrr sp, mscratch          # 取回 frame 指针（mscratch 始终保存 TrapFrame 地址）
     li   t0, 0
     sd   t0, 288(sp)           # depth 归零
 
@@ -122,6 +133,12 @@ atfield_trap_vector:
 
 .Ltrap_nested:
     mv   a0, sp
+    addi sp, sp, -HART_TRAP_OFFSET
+    mv   tp, sp
+    .option push
+    .option norelax
+    la   gp, __global_pointer$
+    .option pop
     call atfield_trap_nested   # 打印后停机，不返回
 
 .Ltrap_halt:
