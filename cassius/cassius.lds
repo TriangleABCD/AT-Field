@@ -1,19 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Cassius — TVM 侧测试负载的链接脚本。
- *
- * 链在 0x9000_0000：
- *   - 在宿主 RAM（0x8000_0000..0x1_8000_0000）里，避开了固件（0x8000_0000 起）
- *     与 longinus（0x8020_0000）；
- *   - 低于机密区起点 0x1_8000_0000；
- *   - 它就是将来 promote 描述符里 `regions[0].gpa` 的取值——TSM 会把这段内容
- *     拷进机密池，并用**同样的 GPA** 建 G-stage 树（identity 映射），所以
- *     "链接地址 = guest 看到的地址"。
- *
- * Symbols consumed by src/start.S:
- *   __global_pointer$    gp
- *   _bss_start/_bss_end  必须 8 字节对齐（用 sd 清零）
- *   _stack_end           初始 sp（栈向下生长）
- */
 
 OUTPUT_ARCH("riscv")
 ENTRY(_start)
@@ -52,7 +37,6 @@ SECTIONS
         PROVIDE(_bss_end = .);
     }
 
-    /* 栈：每 hart 一段（8 × 16 KiB），`start.S` 用 STACK_PER_HART 从 `_stack_end` 往下切。 */
     .stack (NOLOAD) : {
         . = ALIGN(16);
         PROVIDE(_stack_start = .);
