@@ -160,6 +160,36 @@ impl Sha384 {
     }
 }
 
+pub fn hmac_sha384(key: &[u8], parts: &[&[u8]]) -> [u8; DIGEST_LEN] {
+    let mut k_block = [0u8; BLOCK_LEN];
+    if key.len() > BLOCK_LEN {
+        let mut h = Sha384::new();
+        h.update(key);
+        k_block[..DIGEST_LEN].copy_from_slice(&h.finalize());
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_LEN];
+    let mut opad = [0x5cu8; BLOCK_LEN];
+    for i in 0..BLOCK_LEN {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha384::new();
+    inner.update(&ipad);
+    for part in parts {
+        inner.update(part);
+    }
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha384::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize()
+}
+
 #[cfg(feature = "mem-smoke")]
 pub fn smoke_test() {
     const EMPTY_EXPECTED: [u8; DIGEST_LEN] = [
@@ -174,16 +204,23 @@ pub fn smoke_test() {
         0x5b, 0xed, 0x80, 0x86, 0x07, 0x2b, 0xa1, 0xe7, 0xcc, 0x23, 0x58, 0xba, 0xec, 0xa1, 0x34,
         0xc8, 0x25, 0xa7,
     ];
+    const HMAC_TC1_EXPECTED: [u8; DIGEST_LEN] = [
+        0xaf, 0xd0, 0x39, 0x44, 0xd8, 0x48, 0x95, 0x62, 0x6b, 0x08, 0x25, 0xf4, 0xab, 0x46, 0x90,
+        0x7f, 0x15, 0xf9, 0xda, 0xdb, 0xe4, 0x10, 0x1e, 0xc6, 0x82, 0xaa, 0x03, 0x4c, 0x7c, 0xeb,
+        0xc5, 0x9c, 0xfa, 0xea, 0x9e, 0xa9, 0x07, 0x6e, 0xde, 0x7f, 0x4a, 0xf1, 0x52, 0xe8, 0xb2,
+        0xfa, 0x9c, 0xb6,
+    ];
 
     let empty = Sha384::new().finalize();
     let mut abc_h = Sha384::new();
     abc_h.update(b"a");
     abc_h.update(b"bc");
     let abc = abc_h.finalize();
+    let hmac_tc1 = hmac_sha384(&[0x0bu8; 20], &[b"Hi ", b"There"]);
 
-    if empty != EMPTY_EXPECTED || abc != ABC_EXPECTED {
-        crate::println!("\x1b[31m!! SHA384-SMOKE: FAIL（NIST 向量不匹配）\x1b[0m");
+    if empty != EMPTY_EXPECTED || abc != ABC_EXPECTED || hmac_tc1 != HMAC_TC1_EXPECTED {
+        crate::println!("\x1b[31m!! SHA384-SMOKE: FAIL（NIST / RFC4231 向量不匹配）\x1b[0m");
         crate::halt();
     }
-    crate::println!("SHA384-SMOKE: 2 项通过（NIST 空串 / abc）");
+    crate::println!("SHA384-SMOKE: 3 项通过（NIST 空串/abc + RFC4231 HMAC-SHA384）");
 }

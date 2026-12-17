@@ -14,7 +14,6 @@ use crate::tvm::{self, Tvm, TvmError, VcpuState};
 use crate::uart::QEMU_VIRT_UART0;
 
 pub const EXT_COVH: usize = 0x434f_5648;
-const EID_COVG: usize = 0x434f_5647;
 
 pub const SBI_SUCCESS: usize = 0;
 pub const SBI_ERR_FAILED: usize = (-1isize) as usize;
@@ -615,14 +614,12 @@ pub fn handle_tvm_trap(frame: &mut TrapFrame) -> usize {
     let interrupt = cause >> (usize::BITS - 1) != 0;
     let code = cause & !(1 << (usize::BITS - 1));
 
-    if !interrupt && code == 10 && frame.regs[17] == EID_COVG {
-        crate::vprintln!(
-            "COVG: tvm 发起 FID {}（v0 未实现 → NOT_SUPPORTED）",
-            frame.regs[16]
-        );
-        frame.regs[10] = SBI_ERR_NOT_SUPPORTED;
-        frame.regs[11] = 0;
-        frame.mepc = frame.mepc.wrapping_add(4);
+    if !interrupt && code == 10 && frame.regs[17] == crate::covg::EXT_COVG {
+        let tvm_id = match hart::active_tvm_id() {
+            Some(id) => id,
+            None => crate::halt(),
+        };
+        crate::covg::handle(frame, tvm_id, hart::current_id());
         pmp::open_pool_for_tvm();
         return 0;
     }

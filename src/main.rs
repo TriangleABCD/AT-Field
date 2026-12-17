@@ -4,6 +4,7 @@
 #![no_main]
 
 mod console;
+mod covg;
 mod covh;
 mod gstage;
 mod hart;

@@ -111,6 +111,11 @@ pub fn has_active_tvm() -> bool {
     unsafe { (*current()).host.is_some() }
 }
 
+pub fn active_tvm_id() -> Option<TvmId> {
+    // SAFETY: `current()` points exclusively to this hart's initialized `Hart` slot.
+    unsafe { (*current()).host.map(|ctx| ctx.tvm_id) }
+}
+
 pub fn begin_tvm_run(ctx: HostContext) -> bool {
     // SAFETY: `current()` points exclusively to this hart's initialized `Hart` slot.
     unsafe {

@@ -68,7 +68,6 @@ pub struct Tvm {
     exit_block: usize,
     #[cfg_attr(not(feature = "verbose"), allow(dead_code))]
     data_pages: usize,
-    #[allow(dead_code)]
     measurements: [[u8; DIGEST_LEN]; MSMT_REG_COUNT],
     vcpu: VcpuState,
 }
@@ -253,6 +252,48 @@ pub fn release_from_run(id: TvmId, hart_id: usize, vcpu: VcpuState) {
             );
             crate::halt();
         }
+    }
+}
+
+pub fn running_snapshot(
+    id: TvmId,
+    hart_id: usize,
+) -> Option<(GStageTable, [[u8; DIGEST_LEN]; MSMT_REG_COUNT])> {
+    let idx = (id.get() as usize).checked_sub(1)?;
+    if idx >= MAX_TVMS {
+        return None;
+    }
+    let reg = REGISTRY.lock();
+    match reg.slots[idx] {
+        Slot::Active(tvm) if tvm.id == id && tvm.state == TvmState::Running { hart_id } => {
+            Some((tvm.gstage, tvm.measurements))
+        }
+        _ => None,
+    }
+}
+
+pub fn update_running_measurement(
+    id: TvmId,
+    hart_id: usize,
+    msmt_index: usize,
+    digest: [u8; DIGEST_LEN],
+) -> bool {
+    let Some(idx) = (id.get() as usize).checked_sub(1) else {
+        return false;
+    };
+    if idx >= MAX_TVMS || msmt_index >= MSMT_REG_COUNT {
+        return false;
+    }
+    let mut reg = REGISTRY.lock();
+    match reg.slots[idx] {
+        Slot::Active(mut tvm)
+            if tvm.id == id && tvm.state == TvmState::Running { hart_id } =>
+        {
+            tvm.measurements[msmt_index] = digest;
+            reg.slots[idx] = Slot::Active(tvm);
+            true
+        }
+        _ => false,
     }
 }
 
