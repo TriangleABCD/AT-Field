@@ -13,8 +13,6 @@
 //!     回收完成后再重新持表锁清回 `Empty`。
 //!   因此全局 `REGISTRY` 锁与 `pool::TRACKER` 锁**永不嵌套**，且回收期间同一 `TvmId` 不会被并发复分配。
 
-#![allow(dead_code)] // Commit 4a 独立引入模块；Commit 4b 接入 covh.rs 后收窄为 Step 5 字段专用 allow
-
 use spin::Mutex;
 
 use crate::gstage::GStageTable;
@@ -30,10 +28,12 @@ pub enum TvmState {
     /// 已就绪、未被任何物理 hart 执行；可进入 `run` 或被 `destroy`。
     Runnable,
     /// 正在指定物理 hart 上执行；禁止重入 `run`（不变量 I6）与并发 `destroy`。
+    #[allow(dead_code)] // FID 15 (`covh_run_tvm_vcpu`) 接入后使用
     Running { hart_id: usize },
 }
 
 /// 单个 vCPU 的最小执行上下文（v0 单 vCPU，供 `covh_run_tvm_vcpu` 使用）。
+#[allow(dead_code)] // FID 15 (`covh_run_tvm_vcpu`) 接入后读取
 #[derive(Clone, Copy, Debug)]
 pub struct VcpuState {
     /// 通用寄存器 `x0..x31`（`x0` 恒为 0）。
@@ -70,9 +70,12 @@ pub struct Tvm {
     id: TvmId,
     state: TvmState,
     gstage: GStageTable,
+    #[allow(dead_code)] // FID 15 (`covh_run_tvm_vcpu`) 接入后读取
     entry_gpa: usize,
+    #[allow(dead_code)] // FID 15 (`covh_run_tvm_vcpu`) 接入后读取
     exit_block: usize,
     data_pages: usize,
+    #[allow(dead_code)] // FID 15 (`covh_run_tvm_vcpu`) 接入后读取
     vcpu: VcpuState,
 }
 
@@ -100,10 +103,12 @@ impl Tvm {
         self.id
     }
 
+    #[allow(dead_code)]
     pub const fn state(&self) -> TvmState {
         self.state
     }
 
+    #[allow(dead_code)]
     pub const fn gstage(&self) -> &GStageTable {
         &self.gstage
     }
@@ -112,10 +117,12 @@ impl Tvm {
         self.gstage.hgatp()
     }
 
+    #[allow(dead_code)]
     pub const fn entry_gpa(&self) -> usize {
         self.entry_gpa
     }
 
+    #[allow(dead_code)]
     pub const fn exit_block(&self) -> usize {
         self.exit_block
     }
@@ -132,6 +139,7 @@ impl Tvm {
         self.data_pages + self.gstage.table_pages()
     }
 
+    #[allow(dead_code)]
     pub const fn vcpu(&self) -> &VcpuState {
         &self.vcpu
     }
@@ -236,6 +244,7 @@ pub fn commit(tvm: Tvm) {
 }
 
 /// 按 `raw_id` 查询活跃 TVM 的只读快照（用于调试与状态核对）。
+#[allow(dead_code)]
 pub fn snapshot(raw_id: usize) -> Option<Tvm> {
     let (idx, _) = Registry::slot_index(raw_id)?;
     let reg = REGISTRY.lock();
@@ -246,6 +255,7 @@ pub fn snapshot(raw_id: usize) -> Option<Tvm> {
 }
 
 /// 统计当前活跃的 TVM 数量。
+#[allow(dead_code)]
 pub fn active_count() -> usize {
     let reg = REGISTRY.lock();
     reg.slots

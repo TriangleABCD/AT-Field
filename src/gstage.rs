@@ -25,8 +25,6 @@
 //!   固定无执行权限（`X=0`），防止把宿主机 RAM 或固件区误映为机密页；
 //! - 销毁 TVM 时直接调用 `pool::free_all_of(owner)`，按“先数据页、后表页”自动解映射并回收。
 
-#![allow(dead_code)] // `promote` 接入前只有 `mem-smoke` 在调
-
 use crate::page_info::{self, Kind, PAGE_SIZE, PageError, TvmId};
 use crate::pool::{self, PageRange};
 
@@ -116,11 +114,13 @@ impl GStageTable {
     }
 
     /// 根页表物理地址（16 KiB 对齐）。
+    #[allow(dead_code)] // 供 mem-smoke 与后续调试使用
     pub const fn root_pa(&self) -> usize {
         self.root_pa
     }
 
     /// 归属的 TVM 标识。
+    #[allow(dead_code)]
     pub const fn owner(&self) -> TvmId {
         self.owner
     }
