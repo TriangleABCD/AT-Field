@@ -9,6 +9,7 @@ use crate::hart::{self, HostContext, TrapFrame};
 use crate::page_info::{self, Kind, PAGE_SIZE, PageError, TvmId};
 use crate::pmp;
 use crate::pool;
+use crate::sha384::{DIGEST_LEN, Sha384};
 use crate::tvm::{self, Tvm, TvmError, VcpuState};
 use crate::uart::QEMU_VIRT_UART0;
 
@@ -402,6 +403,7 @@ fn build_tvm(id: TvmId, desc: &TvmDesc) -> Result<Tvm, usize> {
 
     let mut total_data_pages = 0usize;
     let mut expected_entry_hpa: Option<usize> = None;
+    let mut region_hpas = [0usize; MAX_REGIONS];
 
     for i in 0..region_count {
         let gpa = desc.regions[i].gpa as usize;
@@ -414,6 +416,7 @@ fn build_tvm(id: TvmId, desc: &TvmDesc) -> Result<Tvm, usize> {
 
         let range = pool::alloc_pages(id, pages, Kind::Data).map_err(page_to_sbi_err)?;
         let hpa = range.address();
+        region_hpas[i] = hpa;
 
         copy_region_from_host(gpa, hpa, size);
 
@@ -462,13 +465,35 @@ fn build_tvm(id: TvmId, desc: &TvmDesc) -> Result<Tvm, usize> {
         return Err(SBI_ERR_FAILED);
     }
 
+    // Measure the confidential pool copies after mapping to prevent host TOCTOU.
+    let initial_measurement = measure_initial_tvm(desc, &region_hpas);
+
     Ok(Tvm::new(
         id,
         gstage,
         entry_gpa,
         desc.exit_block as usize,
         total_data_pages,
+        initial_measurement,
     ))
+}
+
+fn measure_initial_tvm(desc: &TvmDesc, region_hpas: &[usize; MAX_REGIONS]) -> [u8; DIGEST_LEN] {
+    let mut hasher = Sha384::new();
+    hasher.update(b"AT-FIELD-TVM-V1");
+    hasher.update(&desc.entry_gpa.to_le_bytes());
+    hasher.update(&desc.region_count.to_le_bytes());
+    for i in 0..(desc.region_count as usize) {
+        let gpa = desc.regions[i].gpa;
+        let size = desc.regions[i].size as usize;
+        hasher.update(&gpa.to_le_bytes());
+        hasher.update(&desc.regions[i].size.to_le_bytes());
+        // SAFETY: `[region_hpas[i], region_hpas[i] + size)` is newly allocated confidential pool
+        // memory owned exclusively by this TVM while PMP entry 10 is OFF (M-mode readable).
+        let slice = unsafe { core::slice::from_raw_parts(region_hpas[i] as *const u8, size) };
+        hasher.update(slice);
+    }
+    hasher.finalize()
 }
 
 fn copy_region_from_host(src_gpa: usize, dst_hpa: usize, size: usize) {

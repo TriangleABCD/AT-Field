@@ -15,6 +15,7 @@ mod oram;
 mod page_info;
 mod pmp;
 mod pool;
+mod sha384;
 mod trap;
 mod tvm;
 mod uart;
@@ -77,6 +78,7 @@ fn primary_main(hart_id: usize, fdt: usize) {
     {
         pool::smoke_test();
         gstage::smoke_test();
+        sha384::smoke_test();
     }
 
     #[cfg(feature = "verbose")]

@@ -5,8 +5,12 @@ use spin::Mutex;
 use crate::gstage::GStageTable;
 use crate::page_info::TvmId;
 use crate::pool;
+use crate::sha384::DIGEST_LEN;
 
 pub const MAX_TVMS: usize = 15;
+pub const INITIAL_MSMT_COUNT: usize = 2;
+pub const RUNTIME_MSMT_COUNT: usize = 2;
+pub const MSMT_REG_COUNT: usize = INITIAL_MSMT_COUNT + RUNTIME_MSMT_COUNT;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TvmState {
@@ -64,6 +68,8 @@ pub struct Tvm {
     exit_block: usize,
     #[cfg_attr(not(feature = "verbose"), allow(dead_code))]
     data_pages: usize,
+    #[allow(dead_code)]
+    measurements: [[u8; DIGEST_LEN]; MSMT_REG_COUNT],
     vcpu: VcpuState,
 }
 
@@ -74,13 +80,17 @@ impl Tvm {
         entry_gpa: usize,
         exit_block: usize,
         data_pages: usize,
+        initial_measurement: [u8; DIGEST_LEN],
     ) -> Self {
+        let mut measurements = [[0u8; DIGEST_LEN]; MSMT_REG_COUNT];
+        measurements[0] = initial_measurement;
         Self {
             id,
             state: TvmState::Runnable,
             gstage,
             exit_block,
             data_pages,
+            measurements,
             vcpu: VcpuState::new(entry_gpa),
         }
     }
