@@ -20,9 +20,15 @@ unsafe extern "C" {
 }
 
 const EXT_COVH: usize = 0x434f_5648;
+const EID_SRST: usize = 0x5352_5354;
 const FID_GET_TSM_INFO: usize = 0;
 const FID_PROMOTE_TO_TVM: usize = 7;
 const FID_DESTROY_TVM: usize = 8;
+const FID_RUN_TVM_VCPU: usize = 15;
+
+const EXIT_KIND_ECALL: usize = 1;
+#[cfg(feature = "self-tests")]
+const EXIT_KIND_FAULT: usize = 2;
 
 const TVM_DESC_MAGIC: u32 = 0x5646_5441;
 const TVM_DESC_VERSION: u32 = 1;
@@ -67,7 +73,26 @@ struct AtfTvmDesc {
 struct AlignedDesc(AtfTvmDesc);
 
 #[repr(C, align(8))]
-struct ExitBlock([u64; 8]);
+#[derive(Clone, Copy)]
+struct ExitBlock {
+    kind: u64,
+    scause: u64,
+    sepc: u64,
+    stval: u64,
+    gprs: [u64; 4],
+}
+
+impl ExitBlock {
+    const fn zeroed() -> Self {
+        Self {
+            kind: 0,
+            scause: 0,
+            sepc: 0,
+            stval: 0,
+            gprs: [0; 4],
+        }
+    }
+}
 
 const _: () = {
     assert!(core::mem::size_of::<AtfTvmDesc>() == 104);
@@ -89,6 +114,7 @@ extern "C" fn rust_main(hart_id: usize, fdt: usize) -> ! {
         check_host_ram();
         check_covh_self_tests();
         check_promote_self_tests();
+        check_run_self_tests();
         check_confidential_region();
         halt()
     }
@@ -152,6 +178,22 @@ fn covh_destroy(tvm_id: usize) -> (usize, usize) {
     (err, val)
 }
 
+fn covh_run_tvm_vcpu(tvm_id: usize, vcpu_id: usize) -> (usize, usize) {
+    let (err, val): (usize, usize);
+    // SAFETY: Issues COVH FID 15 ecall following SBI calling convention.
+    unsafe {
+        asm!(
+            "ecall",
+            inlateout("a0") tvm_id => err,
+            inlateout("a1") vcpu_id => val,
+            in("a6") FID_RUN_TVM_VCPU,
+            in("a7") EXT_COVH,
+            options(nostack)
+        );
+    }
+    (err, val)
+}
+
 fn cassius_desc(exit_block_addr: u64) -> AlignedDesc {
     let empty = RegionDesc { gpa: 0, size: 0 };
     AlignedDesc(AtfTvmDesc {
@@ -196,7 +238,7 @@ fn run_tvm_lifecycle() {
         max_vcpus
     );
 
-    let exit_block = ExitBlock([0u64; 8]);
+    let exit_block = ExitBlock::zeroed();
     let desc = cassius_desc(&exit_block as *const ExitBlock as u64);
     let (err, tvm_id) = covh_promote(0, 0, CASSIUS_ENTRY, 0, &desc.0 as *const AtfTvmDesc as usize);
     if err != 0 {
@@ -210,6 +252,35 @@ fn run_tvm_lifecycle() {
         CASSIUS_SIZE / 1024
     );
 
+    let (err, kind) = covh_run_tvm_vcpu(tvm_id, 0);
+    // SAFETY: `exit_block` is live on stack and was written by TSM before `covh_run_tvm_vcpu` returned.
+    let block = unsafe { core::ptr::read_volatile(&exit_block) };
+    if err != 0
+        || kind != EXIT_KIND_ECALL
+        || block.kind != EXIT_KIND_ECALL as u64
+        || block.gprs[0] != EID_SRST as u64
+        || block.gprs[1] != 0
+        || block.gprs[2] != 0
+    {
+        crate::println!(
+            "[longinus] ERROR: unexpected TVM exit (err={:#x}, kind={}, block.kind={}, eid={:#x}, scause={:#x}, sepc={:#x})",
+            err,
+            kind,
+            block.kind,
+            block.gprs[0],
+            block.scause,
+            block.sepc
+        );
+        sbi_shutdown();
+    }
+    crate::println!(
+        "[longinus] tvm {} exited: kind {}, eid {:#x}, sepc {:#x}",
+        tvm_id,
+        kind,
+        block.gprs[0],
+        block.sepc
+    );
+
     let (err, _) = covh_destroy(tvm_id);
     if err != 0 {
         crate::println!("[longinus] ERROR: destroy_tvm({}) failed (err={:#x})", tvm_id, err);
@@ -220,7 +291,6 @@ fn run_tvm_lifecycle() {
 
 #[cfg(not(feature = "self-tests"))]
 fn sbi_shutdown() -> ! {
-    const EID_SRST: usize = 0x5352_5354;
     const FID_SYSTEM_RESET: usize = 0;
     const RESET_TYPE_SHUTDOWN: usize = 0;
     const RESET_REASON_NONE: usize = 0;
@@ -328,7 +398,7 @@ fn check_promote_self_tests() {
     const SBI_ERR_INVALID_ADDRESS: usize = (-5isize) as usize;
     const SBI_ERR_OUT_OF_MEMORY: usize = (-16isize) as usize;
 
-    let exit_block = ExitBlock([0u64; 8]);
+    let exit_block = ExitBlock::zeroed();
     let desc = cassius_desc(&exit_block as *const ExitBlock as u64);
 
     let (err, tvm_id) = covh_promote(0, 0, CASSIUS_ENTRY, 0, &desc.0 as *const AtfTvmDesc as usize);
@@ -437,6 +507,92 @@ fn check_promote_self_tests() {
 
     crate::println!(
         "[longinus] PASS 4：COVH promote_to_tvm / destroy_tvm（正例、负例、OOM 回滚与 ID/页复用）全部通过"
+    );
+}
+
+#[cfg(feature = "self-tests")]
+fn check_run_self_tests() {
+    const SBI_ERR_INVALID_PARAM: usize = (-3isize) as usize;
+
+    let (err, _) = covh_run_tvm_vcpu(0, 0);
+    if err != SBI_ERR_INVALID_PARAM {
+        crate::println!("[longinus] FAIL 5a：tvm_id=0 未返回 INVALID_PARAM（{:#x}）", err);
+        halt();
+    }
+    let (err, _) = covh_run_tvm_vcpu(99, 0);
+    if err != SBI_ERR_INVALID_PARAM {
+        crate::println!("[longinus] FAIL 5a：不存在的 tvm_id 未返回 INVALID_PARAM（{:#x}）", err);
+        halt();
+    }
+
+    let exit_block = ExitBlock::zeroed();
+    let desc = cassius_desc(&exit_block as *const ExitBlock as u64);
+    let (err, tvm_id) = covh_promote(0, 0, CASSIUS_ENTRY, 0, &desc.0 as *const AtfTvmDesc as usize);
+    if err != 0 || tvm_id == 0 {
+        crate::println!("[longinus] FAIL 5b：promote 失败（err={:#x}）", err);
+        halt();
+    }
+
+    let (err, _) = covh_run_tvm_vcpu(tvm_id, 1);
+    if err != SBI_ERR_INVALID_PARAM {
+        crate::println!("[longinus] FAIL 5b：vcpu_id=1 未返回 INVALID_PARAM（{:#x}）", err);
+        halt();
+    }
+
+    let (err, kind) = covh_run_tvm_vcpu(tvm_id, 0);
+    // SAFETY: `exit_block` is live on stack and was written by TSM before `covh_run_tvm_vcpu` returned.
+    let first = unsafe { core::ptr::read_volatile(&exit_block) };
+    if err != 0
+        || kind != EXIT_KIND_ECALL
+        || first.kind != EXIT_KIND_ECALL as u64
+        || first.scause != 10
+        || first.sepc < CASSIUS_ENTRY as u64
+        || first.sepc >= (CASSIUS_ENTRY + CASSIUS_SIZE) as u64
+        || first.gprs != [EID_SRST as u64, 0, 0, 0]
+    {
+        crate::println!(
+            "[longinus] FAIL 5c：首次 run 退出不符（err={:#x} kind={} block.kind={} scause={} sepc={:#x} gprs={:#x?}）",
+            err,
+            kind,
+            first.kind,
+            first.scause,
+            first.sepc,
+            first.gprs
+        );
+        halt();
+    }
+
+    // Re-entering resumes at `sepc + 4`, where cassius executes `wfi` and traps via mstatus.TW=1.
+    let (err, kind) = covh_run_tvm_vcpu(tvm_id, 0);
+    // SAFETY: Same live stack `exit_block` written by TSM during the second run.
+    let second = unsafe { core::ptr::read_volatile(&exit_block) };
+    if err != 0
+        || kind != EXIT_KIND_FAULT
+        || second.kind != EXIT_KIND_FAULT as u64
+        || second.scause != 2
+        || second.sepc < first.sepc + 4
+        || second.gprs != [0; 4]
+    {
+        crate::println!(
+            "[longinus] FAIL 5d：重入故障退出不符（err={:#x} kind={} block.kind={} scause={} sepc={:#x} gprs={:#x?}）",
+            err,
+            kind,
+            second.kind,
+            second.scause,
+            second.sepc,
+            second.gprs
+        );
+        halt();
+    }
+
+    let (err, _) = covh_destroy(tvm_id);
+    if err != 0 {
+        crate::println!("[longinus] FAIL 5e：run 后 destroy 失败（err={:#x}）", err);
+        halt();
+    }
+
+    crate::println!(
+        "[longinus] PASS 5：COVH run_tvm_vcpu（cassius 实跑、SRST 退出、sepc+4 重入与 TW 故障隔离）全部通过"
     );
 }
 
