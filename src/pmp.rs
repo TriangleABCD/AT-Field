@@ -24,7 +24,7 @@ pub const MSECCFG_MMWP: usize = 1 << 1;
 pub const MSECCFG_RLB: usize = 1 << 2;
 
 // Smepmp (MML=1) pmpcfg low-byte encodings (L=bit7, X=bit2, W=bit1, R=bit0).
-pub(crate) mod smepmp {
+mod smepmp {
     pub const SHARED_RW: usize = 0b0000_0110;
     pub const M_ONLY_RX: usize = 0b1000_0101;
     pub const M_ONLY_R: usize = 0b1000_0001;
@@ -33,7 +33,7 @@ pub(crate) mod smepmp {
     pub const OFF: usize = 0x00;
 }
 
-pub(crate) const TOR_FIELD: usize = 0x08;
+const TOR_FIELD: usize = 0x08;
 
 const ENCODINGS: [usize; 16] = [
     smepmp::SHARED_RW | TOR_FIELD,   // 0: low MMIO [0, oram_cfg)

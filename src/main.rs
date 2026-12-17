@@ -5,7 +5,6 @@
 
 mod console;
 mod covh;
-mod fdt;
 mod gstage;
 mod hart;
 mod init;
@@ -18,7 +17,6 @@ mod pmp;
 mod pool;
 mod trap;
 mod tvm;
-mod tvm_pmp;
 mod uart;
 
 use core::arch::global_asm;
@@ -34,21 +32,17 @@ pub extern "C" fn _primary_main(hart_id: usize, fdt: usize, hooks: usize) {
     clear_bss_once();
     console_init_once();
     trap::set_foreign_hook(hooks);
-    if primary_main(hart_id, fdt).is_err() {
-        halt();
-    }
+    primary_main(hart_id, fdt);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _secondary_main(hart_id: usize, fdt: usize, hooks: usize) {
     console_init_once();
     trap::set_foreign_hook(hooks);
-    if secondary_main(hart_id, fdt).is_err() {
-        halt();
-    }
+    secondary_main(hart_id, fdt);
 }
 
-fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
+fn primary_main(hart_id: usize, fdt: usize) {
     crate::println!("\x1b[31mHART {}: AT Field init (primary)\x1b[0m", hart_id);
 
     hart::init(hart_id, hart::Role::Primary);
@@ -66,7 +60,6 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
         (stack_high - stack_low) / 1024
     );
     layout::report();
-    fdt::report(fdt);
     init::report(fdt);
 
     mem::init();
@@ -89,23 +82,13 @@ fn primary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
     crate::println!("--- PMP: 装入后的配置 ---");
     pmp::report();
 
-    tvm_pmp::report();
-
     #[cfg(feature = "oram-smoke")]
     oram::smoke_test();
 
     trap::take_over();
-
-    if PMP_SELF_TEST {
-        trap::probe_write_to_code(layout::conf_start());
-    }
-
-    Ok(())
 }
 
-const PMP_SELF_TEST: bool = false;
-
-fn secondary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
+fn secondary_main(hart_id: usize, fdt: usize) {
     crate::println!(
         "\x1b[33mHART {}: AT Field init (secondary), fdt {:#x}\x1b[0m",
         hart_id,
@@ -128,7 +111,6 @@ fn secondary_main(hart_id: usize, fdt: usize) -> Result<(), Error> {
 
     pmp::install_on_hart(hart_id);
     trap::take_over();
-    Ok(())
 }
 
 fn console_init_once() {
@@ -186,10 +168,4 @@ pub(crate) fn halt() -> ! {
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     halt()
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy)]
-pub enum Error {
-    Unimplemented,
 }

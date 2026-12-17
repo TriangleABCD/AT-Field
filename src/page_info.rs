@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#![allow(dead_code)]
-
 use core::mem::size_of;
 
 use crate::layout;
@@ -12,8 +10,6 @@ pub const PAGE_SIZE: usize = 4096;
 pub struct TvmId(u8);
 
 impl TvmId {
-    pub const MAX_COUNT: usize = u8::MAX as usize;
-
     pub const fn new(raw: u8) -> Option<Self> {
         if raw == 0 { None } else { Some(Self(raw)) }
     }
@@ -65,10 +61,6 @@ impl PageInfo {
         }
     }
 
-    pub const fn free() -> Self {
-        Self { owner: 0, flags: 0 }
-    }
-
     pub const fn is_free(&self) -> bool {
         self.owner == 0
     }
@@ -87,17 +79,6 @@ impl PageInfo {
 
     pub const fn is_structure(&self) -> bool {
         self.flags & flags::STRUCTURE != 0
-    }
-
-    pub const fn to_raw(&self) -> u16 {
-        ((self.flags as u16) << 8) | self.owner as u16
-    }
-
-    pub const fn from_raw(raw: u16) -> Self {
-        Self {
-            owner: raw as u8,
-            flags: (raw >> 8) as u8,
-        }
     }
 
     pub fn assign(&mut self, owner: TvmId, kind: Kind) -> Result<(), PageError> {
@@ -194,10 +175,6 @@ pub fn metadata_bytes(pages: usize) -> usize {
     bitmap_bytes(pages) + ledger_bytes(pages)
 }
 
-pub fn metadata_pages(pages: usize) -> usize {
-    metadata_bytes(pages).div_ceil(PAGE_SIZE)
-}
-
 pub struct Bitmap<'a> {
     words: &'a mut [u64],
     bits: usize,
@@ -261,10 +238,6 @@ impl<'a> Bitmap<'a> {
             total += (self.words[full] & keep).count_ones() as usize;
         }
         total
-    }
-
-    pub fn find_contiguous_free(&self, start: usize, count: usize) -> Option<usize> {
-        self.find_contiguous_free_aligned(start, count, 1, 0)
     }
 
     pub fn find_contiguous_free_aligned(

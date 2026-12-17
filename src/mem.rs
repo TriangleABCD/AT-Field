@@ -2,7 +2,6 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::page_info::PAGE_SIZE;
 use crate::{halt, layout};
 
 static START: AtomicUsize = AtomicUsize::new(0);
@@ -44,11 +43,6 @@ pub fn alloc_bytes(bytes: usize, align: usize) -> Option<usize> {
     }
     CURSOR.store(end, Ordering::Release);
     Some(aligned)
-}
-
-#[allow(dead_code)]
-pub fn alloc_pages(count: usize) -> Option<usize> {
-    alloc_bytes(count.checked_mul(PAGE_SIZE)?, PAGE_SIZE)
 }
 
 pub fn seal() {

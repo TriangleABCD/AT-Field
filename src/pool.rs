@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#![allow(dead_code)]
-
 use spin::Mutex;
 
 use crate::page_info::{self, Bitmap, Kind, PageError, PageInfo, TvmId};
@@ -118,6 +116,7 @@ impl Tracker {
         Ok(())
     }
 
+    #[cfg(feature = "mem-smoke")]
     pub fn unmap_pages(&mut self, range: PageRange) -> Result<(), PageError> {
         self.check_range(range)?;
         for index in range.start..range.end() {
@@ -242,6 +241,7 @@ pub fn mark_mapped(range: PageRange) -> Result<(), PageError> {
     with(|tracker| tracker.mark_mapped(range)).unwrap_or(Err(PageError::NotReady))
 }
 
+#[cfg(feature = "mem-smoke")]
 pub fn unmap_pages(range: PageRange) -> Result<(), PageError> {
     with(|tracker| tracker.unmap_pages(range)).unwrap_or(Err(PageError::NotReady))
 }

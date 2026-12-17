@@ -92,12 +92,6 @@ pub fn trap_frame(hart_id: usize) -> *mut TrapFrame {
     unsafe { core::ptr::addr_of_mut!((*at(hart_id)).trap) }
 }
 
-#[allow(dead_code)]
-pub fn role() -> Role {
-    // SAFETY: `current()` points to this hart's initialized `Hart` struct.
-    unsafe { (*current()).role }
-}
-
 pub fn stack_bounds() -> (usize, usize) {
     // SAFETY: `current()` points to this hart's initialized `Hart` struct.
     unsafe {

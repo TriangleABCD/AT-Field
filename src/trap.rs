@@ -433,14 +433,3 @@ fn cause_name(code: usize, interrupt: bool) -> &'static str {
         _ => "未知异常号",
     }
 }
-
-pub fn probe_write_to_code(address: usize) {
-    crate::println!(
-        "TRAP: 向代码区 {:#x} 写一字节（PMP 里是 L=1 RX），期望 store/AMO access fault",
-        address
-    );
-    // SAFETY: Intentional access-fault probe against locked RX code region; traps and halts.
-    unsafe { (address as *mut u8).write_volatile(0xff) };
-    crate::println!("!! 意外：写代码区没有触发 fault（PMP 没对 M 模式生效）");
-    halt();
-}
