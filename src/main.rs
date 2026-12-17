@@ -27,6 +27,7 @@ mod page_info;
 mod pmp;
 mod pool;
 mod trap;
+mod tvm;
 mod tvm_pmp;
 mod uart;
 
