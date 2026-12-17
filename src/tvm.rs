@@ -3,14 +3,54 @@
 use spin::Mutex;
 
 use crate::gstage::GStageTable;
+use crate::layout;
 use crate::page_info::TvmId;
 use crate::pool;
-use crate::sha384::DIGEST_LEN;
+use crate::sha384::{DIGEST_LEN, Sha384};
 
 pub const MAX_TVMS: usize = 15;
-pub const INITIAL_MSMT_COUNT: usize = 2;
+pub const INITIAL_MSMT_COUNT: usize = 3;
 pub const RUNTIME_MSMT_COUNT: usize = 2;
 pub const MSMT_REG_COUNT: usize = INITIAL_MSMT_COUNT + RUNTIME_MSMT_COUNT;
+
+static TSM_MEASUREMENT: spin::Once<[u8; DIGEST_LEN]> = spin::Once::new();
+
+pub fn measure_tsm() {
+    let digest = *TSM_MEASUREMENT.call_once(|| {
+        let start = layout::conf_start();
+        let end = layout::code_region_end();
+        let len = end - start;
+        let mut hasher = Sha384::new();
+        hasher.update(b"AT-FIELD-TSM-V1");
+        hasher.update(&(start as u64).to_le_bytes());
+        hasher.update(&(end as u64).to_le_bytes());
+        // SAFETY: `[conf_start, code_region_end)` is AT Field's static RX image in PMP entry 7 (M_ONLY_RX).
+        let image = unsafe { core::slice::from_raw_parts(start as *const u8, len) };
+        hasher.update(image);
+        hasher.finalize()
+    });
+    let _ = digest;
+    crate::vprintln!(
+        "ATTEST: TSM RX 度量完成 [{:#x}, {:#x}) → {:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}...",
+        layout::conf_start(),
+        layout::code_region_end(),
+        digest[0],
+        digest[1],
+        digest[2],
+        digest[3],
+        digest[4],
+        digest[5],
+        digest[6],
+        digest[7]
+    );
+}
+
+pub fn tsm_measurement() -> [u8; DIGEST_LEN] {
+    match TSM_MEASUREMENT.get() {
+        Some(&digest) => digest,
+        None => crate::halt(),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TvmState {
@@ -79,10 +119,12 @@ impl Tvm {
         entry_gpa: usize,
         exit_block: usize,
         data_pages: usize,
+        tsm_measurement: [u8; DIGEST_LEN],
         initial_measurement: [u8; DIGEST_LEN],
     ) -> Self {
         let mut measurements = [[0u8; DIGEST_LEN]; MSMT_REG_COUNT];
-        measurements[0] = initial_measurement;
+        measurements[0] = tsm_measurement;
+        measurements[1] = initial_measurement;
         Self {
             id,
             state: TvmState::Runnable,

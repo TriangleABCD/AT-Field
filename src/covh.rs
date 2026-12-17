@@ -473,6 +473,7 @@ fn build_tvm(id: TvmId, desc: &TvmDesc) -> Result<Tvm, usize> {
         entry_gpa,
         desc.exit_block as usize,
         total_data_pages,
+        tvm::tsm_measurement(),
         initial_measurement,
     ))
 }

@@ -89,6 +89,7 @@ fn primary_main(hart_id: usize, fdt: usize) {
     }
 
     pmp::install();
+    tvm::measure_tsm();
 
     #[cfg(feature = "verbose")]
     {

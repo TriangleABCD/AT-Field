@@ -59,13 +59,13 @@ struct AtfEvidence {
     _pad: u32,
     tcb_svn: u64,
     challenge: [u8; DIGEST_LEN],
-    measurements: [[u8; DIGEST_LEN]; 4],
+    measurements: [[u8; DIGEST_LEN]; 5],
     tag: [u8; DIGEST_LEN],
 }
 
 const _: () = {
     assert!(size_of::<AttestationCapabilities>() == 336);
-    assert!(size_of::<AtfEvidence>() == 312);
+    assert!(size_of::<AtfEvidence>() == 360);
 };
 
 #[repr(C, align(4096))]
@@ -97,7 +97,7 @@ fn run_covg_attestation() {
         || len != size_of::<AttestationCapabilities>()
         || caps.hash_algorithm != HASH_ALG_SHA384
         || caps.certificate_formats != ATTEST_FORMAT_ATFIELD_RAW
-        || caps.initial_measurements != 2
+        || caps.initial_measurements != 3
         || caps.runtime_measurements != 2
     {
         crate::println!("[cassius] ERROR: get_attcaps failed (err={:#x}, len={})", err, len);
@@ -111,31 +111,41 @@ fn run_covg_attestation() {
     );
 
     let (err, len) = covg_call3(FID_READ_MEASUREMENT, io_gpa, DIGEST_LEN, 0);
-    let init_msmt = read_digest(io_gpa);
-    if err != 0 || len != DIGEST_LEN || init_msmt == [0; DIGEST_LEN] {
+    let tsm_msmt = read_digest(io_gpa);
+    if err != 0 || len != DIGEST_LEN || tsm_msmt == [0; DIGEST_LEN] {
         crate::println!("[cassius] ERROR: read_measurement(0) failed (err={:#x})", err);
         halt();
     }
-    crate::print!("[cassius] msmt[0]: ");
-    print_hex_prefix(&init_msmt);
+    crate::print!("[cassius] tsm msmt[0]: ");
+    print_hex_prefix(&tsm_msmt);
+    crate::println!("...");
+
+    let (err, len) = covg_call3(FID_READ_MEASUREMENT, io_gpa, DIGEST_LEN, 1);
+    let tvm_msmt = read_digest(io_gpa);
+    if err != 0 || len != DIGEST_LEN || tvm_msmt == [0; DIGEST_LEN] || tvm_msmt == tsm_msmt {
+        crate::println!("[cassius] ERROR: read_measurement(1) failed (err={:#x})", err);
+        halt();
+    }
+    crate::print!("[cassius] tvm msmt[1]: ");
+    print_hex_prefix(&tvm_msmt);
     crate::println!("...");
 
     const RTMR_INPUT: [u8; DIGEST_LEN] = [0x42; DIGEST_LEN];
     write_digest(io_gpa, &RTMR_INPUT);
-    let (err, _) = covg_call3(FID_EXTEND_MEASUREMENT, io_gpa, DIGEST_LEN, 2);
+    let (err, _) = covg_call3(FID_EXTEND_MEASUREMENT, io_gpa, DIGEST_LEN, 3);
     if err != 0 {
-        crate::println!("[cassius] ERROR: extend_measurement(2) failed (err={:#x})", err);
+        crate::println!("[cassius] ERROR: extend_measurement(3) failed (err={:#x})", err);
         halt();
     }
 
-    let (err, len) = covg_call3(FID_READ_MEASUREMENT, io_gpa, DIGEST_LEN, 2);
-    let rtmr2 = read_digest(io_gpa);
-    if err != 0 || len != DIGEST_LEN || rtmr2 == [0; DIGEST_LEN] {
-        crate::println!("[cassius] ERROR: read_measurement(2) failed (err={:#x})", err);
+    let (err, len) = covg_call3(FID_READ_MEASUREMENT, io_gpa, DIGEST_LEN, 3);
+    let rtmr3 = read_digest(io_gpa);
+    if err != 0 || len != DIGEST_LEN || rtmr3 == [0; DIGEST_LEN] {
+        crate::println!("[cassius] ERROR: read_measurement(3) failed (err={:#x})", err);
         halt();
     }
-    crate::print!("[cassius] rtmr[2]: ");
-    print_hex_prefix(&rtmr2);
+    crate::print!("[cassius] rtmr[3]: ");
+    print_hex_prefix(&rtmr3);
     crate::println!("...");
 
     const CHALLENGE: [u8; DIGEST_LEN] = [0xa5; DIGEST_LEN];
@@ -157,9 +167,10 @@ fn run_covg_attestation() {
         || ev.tvm_id == 0
         || ev.tcb_svn != 1
         || ev.challenge != CHALLENGE
-        || ev.measurements[0] != init_msmt
-        || ev.measurements[1] != [0; DIGEST_LEN]
-        || ev.measurements[2] != rtmr2
+        || ev.measurements[0] != tsm_msmt
+        || ev.measurements[1] != tvm_msmt
+        || ev.measurements[2] != [0; DIGEST_LEN]
+        || ev.measurements[3] != rtmr3
         || ev.tag == [0; DIGEST_LEN]
     {
         crate::println!(
@@ -206,19 +217,20 @@ fn run_covg_negative_tests() {
         crate::println!("[cassius] FAIL COVG: UART MMIO 困惑代理 GPA 应被拒（{:#x}）", err);
         halt();
     }
-    let (err, _) = covg_call3(FID_EXTEND_MEASUREMENT, io_gpa, DIGEST_LEN, 0);
-    if err != SBI_ERR_INVALID_PARAM {
-        crate::println!("[cassius] FAIL COVG: 只读初始度量 idx=0 不得 extend（{:#x}）", err);
-        halt();
+    for ro_idx in 0..3 {
+        let (err, _) = covg_call3(FID_EXTEND_MEASUREMENT, io_gpa, DIGEST_LEN, ro_idx);
+        if err != SBI_ERR_INVALID_PARAM {
+            crate::println!(
+                "[cassius] FAIL COVG: 只读初始度量 idx={} 不得 extend（{:#x}）",
+                ro_idx,
+                err
+            );
+            halt();
+        }
     }
-    let (err, _) = covg_call3(FID_EXTEND_MEASUREMENT, io_gpa, DIGEST_LEN, 1);
+    let (err, _) = covg_call3(FID_READ_MEASUREMENT, io_gpa, DIGEST_LEN, 5);
     if err != SBI_ERR_INVALID_PARAM {
-        crate::println!("[cassius] FAIL COVG: 只读 ORAM 度量 idx=1 不得 extend（{:#x}）", err);
-        halt();
-    }
-    let (err, _) = covg_call3(FID_READ_MEASUREMENT, io_gpa, DIGEST_LEN, 4);
-    if err != SBI_ERR_INVALID_PARAM {
-        crate::println!("[cassius] FAIL COVG: 越界 idx=4 应被拒（{:#x}）", err);
+        crate::println!("[cassius] FAIL COVG: 越界 idx=5 应被拒（{:#x}）", err);
         halt();
     }
     let (err, _) = covg_get_evidence(0, 0, io_gpa, 1, ev_gpa, PAGE_SIZE);

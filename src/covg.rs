@@ -83,12 +83,12 @@ const _: () = {
     assert!(offset_of!(AttestationCapabilities, runtime_measurements) == 17);
     assert!(offset_of!(AttestationCapabilities, msmt_regs) == 20);
 
-    assert!(size_of::<AtfEvidence>() == 312);
+    assert!(size_of::<AtfEvidence>() == 360);
     assert!(offset_of!(AtfEvidence, magic) == 0);
     assert!(offset_of!(AtfEvidence, tcb_svn) == 16);
     assert!(offset_of!(AtfEvidence, challenge) == 24);
     assert!(offset_of!(AtfEvidence, measurements) == 72);
-    assert!(offset_of!(AtfEvidence, tag) == 264);
+    assert!(offset_of!(AtfEvidence, tag) == 312);
 };
 
 pub fn handle(frame: &mut TrapFrame, tvm_id: TvmId, hart_id: usize) {
@@ -332,6 +332,7 @@ fn get_evidence(
             &measurements[1],
             &measurements[2],
             &measurements[3],
+            &measurements[4],
             &pub_key[..pub_key_size],
         ],
     );
